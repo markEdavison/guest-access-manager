@@ -231,6 +231,33 @@ def initialize_database():
                     door_type
                 ))
 
+        for suite_id in suite_ids:
+            for room_number in range(1, 5):
+                room_id = f"{suite_id}-{room_number}"
+
+                assigned_doors = [
+                    f"{suite_id}_main",
+                    f"{suite_id}_{room_number}"
+                ]
+
+                if (
+                    suite_id[1] == "1"
+                    and room_number in (3, 4)
+                ):
+                    assigned_doors.append(
+                        f"{suite_id}_{room_number}_out"
+                    )
+
+                for door_id in assigned_doors:
+                    connection.execute("""
+                        INSERT OR IGNORE INTO room_doors
+                        (room_id, door_id)
+                        VALUES (?, ?)
+                    """, (
+                        room_id,
+                        door_id
+                    ))
+
 from datetime import datetime
 
 def save_reservation(
