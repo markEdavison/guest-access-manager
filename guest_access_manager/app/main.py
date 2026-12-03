@@ -85,7 +85,36 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 self.send_error(403, "Invalid security token")
                 return
 
-            self.send_error(501, "Cancellation not enabled yet")
+
+            try:
+                reservation_ids = form.get("reservation_id", [])
+
+                if len(reservation_ids) != 1:
+                    raise ValueError()
+
+                reservation_id = int(reservation_ids[0])
+
+                if reservation_id <= 0:
+                    raise ValueError()
+
+            except ValueError:
+                self.send_error(400, "Invalid reservation ID")
+                return
+
+            try:
+                cancelled = cancel_reservation(reservation_id)
+            except Exception:
+                self.send_error(500, "Database error")
+                return
+
+            if not cancelled:
+                self.send_error(409, "Reservation cannot be cancelled")
+                return
+
+            self.send_response(303)
+            self.send_header("Location", "./")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             return
             
         if self.path == "/save-reservation":
