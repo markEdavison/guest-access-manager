@@ -834,7 +834,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         <option value="A101">A101</option>
     </select>
 
-    <button type="submit">Save Reservation</button>
+    <button type="submit" id="reservation-submit">Save Reservation</button>
     <p id="reservation-message">Enter reservation details and click Save Reservation.</p>
 </form>
 
