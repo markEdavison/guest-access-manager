@@ -952,9 +952,198 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         <head>
             <title>Guest Access Manager</title>
             <meta name="viewport" content="width=device-width, initial-scale=1">
+
+            <style>
+                * {
+                    box-sizing: border-box;
+                }
+
+                body {
+                    font-family: Arial, Helvetica, sans-serif;
+                    background: #f1f5f9;
+                    color: #243247;
+                    margin: 0;
+                    padding: 24px;
+                    font-size: 14px;
+                }
+
+                h1 {
+                    background: #172d46;
+                    color: white;
+                    padding: 24px;
+                    margin: -24px -24px 24px;
+                    font-size: 26px;
+                    font-weight: 600;
+                }
+
+                h2, h3 {
+                    color: #172d46;
+                    margin-top: 24px;
+                }
+
+                form {
+                    background: white;
+                    padding: 20px;
+                    border-radius: 10px;
+                    border: 1px solid #dce3eb;
+                }
+
+                input:not([type="checkbox"]):not([type="hidden"]),
+                select {
+                    padding: 10px 12px;
+                    border: 1px solid #cbd5e1;
+                    border-radius: 6px;
+                    font-size: 14px;
+                    background: white;
+                    color: #243247;
+                }
+
+                input:focus, select:focus {
+                    outline: 2px solid #93bce5;
+                }
+
+                input[type="checkbox"] {
+                    accent-color: #2463a0;
+                    cursor: pointer;
+                }
+
+                button {
+                    background: #2463a0;
+                    color: white;
+                    border: none;
+                    border-radius: 6px;
+                    padding: 10px 16px;
+                    font-size: 14px;
+                    cursor: pointer;
+                }
+
+                button:hover {
+                    background: #194d80;
+                }
+
+                button:disabled {
+                    background: #94a3b8;
+                    cursor: not-allowed;
+                }
+
+                table {
+                    width: 100%;
+                    border-collapse: collapse;
+                    background: white;
+                    font-size: 13px;
+                }
+
+                th {
+                    background: #223c58;
+                    color: white;
+                    text-align: left;
+                    padding: 12px;
+                }
+
+                td {
+                    padding: 12px;
+                    border-bottom: 1px solid #e2e8f0;
+                }
+
+                tr:nth-child(even) {
+                    background: #f8fafc;
+                }
+
+                fieldset {
+                    background: white;
+                    border: 1px solid #cbd5e1;
+                    border-radius: 8px;
+                    padding: 14px;
+                    margin-bottom: 10px;
+                }
+
+                legend {
+                    color: #172d46;
+                    font-weight: bold;
+                    padding: 0 8px;
+                }
+
+                #suite-room-list {
+                    display: grid;
+                    grid-template-columns:
+                        repeat(auto-fit, minmax(280px, 1fr));
+                    gap: 12px;
+                    margin-top: 16px;
+                }
+
+                #selected-room-count {
+                    color: #2463a0;
+                    font-size: 18px;
+                }
+
+                a {
+                    color: #2463a0;
+                }
+
+                #main-navigation {
+                    display: flex;
+                    flex-wrap: wrap;
+                    gap: 6px;
+                    background: #223c58;
+                    padding: 10px 24px;
+                    margin: -24px -24px 24px;
+                }
+
+                #main-navigation button {
+                    background: transparent;
+                    color: #dce6f0;
+                    padding: 12px 16px;
+                    border-radius: 6px;
+                    font-size: 14px;
+                    font-weight: 500;
+                }
+
+                #main-navigation button:hover {
+                    background: #345675;
+                    color: white;
+                }
+
+                #main-navigation button.active {
+                    background: #397bb6;
+                    color: white;
+                }
+
+                .page-section {
+                    display: none;
+                }
+
+                .page-section.active {
+                    display: block;
+                }
+
+            </style>
         </head>
         <body>
             <h1>Guest Access Manager</h1>
+
+            <nav id="main-navigation">
+                <button type="button" data-page="dashboard">
+                    Dashboard
+                </button>
+                <button type="button" data-page="new-reservation">
+                    New Reservation
+                </button>
+                <button type="button" data-page="reservations">
+                    Reservations
+                </button>
+                <button type="button" data-page="availability">
+                    Room Availability
+                </button>
+                <button type="button" data-page="guest-access">
+                    Guest Access
+                </button>
+                <button type="button" data-page="locks">
+                    Lock Management
+                </button>
+                <button type="button" data-page="administration">
+                    Administration
+                </button>
+            </nav>
             
 <form method="POST" action="logout">
     <input
@@ -965,9 +1154,19 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     <button type="submit">Log Out</button>
 </form>
 
-            <h2>System Setup Successful</h2>
-            
-<h2>New Guest Reservation</h2>
+
+
+            <section id="page-dashboard" class="page-section active">
+                <h2>Property Overview</h2>
+                <p>Welcome to Guest Access Manager.</p>
+
+                <h3>Property Configuration</h3>
+
+                <pre id="configuration-summary">Loading configuration...</pre>
+            </section>
+
+            <section id="page-new-reservation" class="page-section">
+                <h2>New Guest Reservation</h2>
 
 <form id="reservation-form" method="POST" action="save-reservation">
     <input type="hidden" name="reservation_id" id="reservation-id" value="">
@@ -1019,7 +1218,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     <button type="submit" id="reservation-submit">Save Reservation</button>
     <p id="reservation-message">Enter reservation details and click Save Reservation.</p>
 </form>
-
+            </section>
 <script>
     const checkin = document.getElementById("checkin");
     const date = new Date();
@@ -1125,9 +1324,14 @@ rooms.forEach(room => {
 </script>
 
 
-<h3>Available Room Configuration</h3>
 
-<div id="configured-rooms">Loading rooms...</div>
+            <section id="page-availability" class="page-section">
+                <h2>Room Availability</h2>
+
+                <div id="configured-rooms">
+                    Loading rooms...
+                </div>
+            </section>
 
 <script>
 
@@ -1224,10 +1428,6 @@ fetch("rooms")
 
 <hr>
 
-<h3>Property Configuration</h3>
-
-<pre id="configuration-summary">Loading configuration...</pre>
-
 <script>
 fetch("configuration-summary")
     .then(response => {
@@ -1249,11 +1449,14 @@ fetch("configuration-summary")
 <hr>
 
 
-<h3>Saved Reservations</h3>
 
-<div id="saved-reservations">
-    Loading reservations...
-</div>
+            <section id="page-reservations" class="page-section">
+                <h2>Saved Reservations</h2>
+
+                <div id="saved-reservations">
+                    Loading reservations...
+                </div>
+            </section>
 
 <script>
 fetch("reservations")
@@ -1355,6 +1558,9 @@ fetch("reservations")
                 document.getElementById("reservation-submit").textContent =
                     "Update Reservation";
 
+
+                showPage("new-reservation");
+
                 form.scrollIntoView({ behavior: "smooth" });
             });
 
@@ -1407,13 +1613,24 @@ fetch("reservations")
     });
 </script>
 
-<hr>
-<p>Schlage lock connection: Connected to Home Assistant</p>
-<p>A101 lock status: <span id="a101-state">Checking...</span></p>
-<h3>A101 Programmed Codes</h3>
-<ul id="a101-codes-list">
-  <li>Loading...</li>
-</ul>
+            <section id="page-locks" class="page-section">
+                <h2>Lock Management</h2>
+
+                <h3>Installed Test Lock — A101 Main</h3>
+
+                <p>Connection: Home Assistant</p>
+
+                <p>
+                    Lock status:
+                    <strong id="a101-state">Checking...</strong>
+                </p>
+
+                <h3>A101 Programmed Codes</h3>
+
+                <ul id="a101-codes-list">
+                    <li>Loading...</li>
+                </ul>
+            </section>
 
 <script>
 fetch("a101-codes")
@@ -1452,8 +1669,84 @@ fetch("a101-status")
   .catch(() => {
     document.getElementById("a101-state").textContent = "Unavailable";
   });
-</script>            <p>Guest PIN automation: Not configured</p>
+</script>            
+
+            <section id="page-guest-access" class="page-section">
+                <h2>Guest Access Management</h2>
+
+                <p>Manage guest PINs and scheduled door access.</p>
+
+                <h3>Automatic Guest Access</h3>
+
+                <p>Default check-in: 2:30 PM</p>
+                <p>Default checkout: 11:30 AM</p>
+                <p>Guest PIN length: 6 digits</p>
+                <p>Automation status: Not configured</p>
+
+                <h3>Guest Access Schedule</h3>
+
+                <p>Guest access scheduling is under development.</p>
+            </section>
+
+            <section id="page-administration" class="page-section">
+                <h2>Administration</h2>
+
+                <h3>Property Settings</h3>
+
+                <p>Buildings: 2</p>
+                <p>Suites: 8</p>
+                <p>Guest rooms: 32</p>
+                <p>Configured locks: 48</p>
+
+                <h3>Reservation Defaults</h3>
+
+                <p>Check-in time: 2:30 PM</p>
+                <p>Checkout time: 11:30 AM</p>
+                <p>Time zone: America/Chicago</p>
+
+                <h3>Staff Management</h3>
+
+                <p>Administrator access</p>
+                <p>Front desk access</p>
+
+                <h3>System Information</h3>
+
+                <p>Platform: Home Assistant</p>
+                <p>Database: Local SQLite</p>
+                <p>Lock integration: Schlage Wi-Fi</p>
+            </section>
+
             <p>A101 pilot: Existing Home Assistant scripts unchanged</p>
+
+            <script>
+                function showPage(pageName) {
+                    document.querySelectorAll(".page-section")
+                        .forEach(section => {
+                            section.classList.toggle(
+                                "active",
+                                section.id === "page-" + pageName
+                            );
+                        });
+
+                    document.querySelectorAll("#main-navigation button")
+                        .forEach(button => {
+                            button.classList.toggle(
+                                "active",
+                                button.dataset.page === pageName
+                            );
+                        });
+                }
+
+                document.querySelectorAll("#main-navigation button")
+                    .forEach(button => {
+                        button.addEventListener("click", () => {
+                            showPage(button.dataset.page);
+                        });
+                    });
+
+                showPage("dashboard");
+            </script>
+
         </body>
         </html>
         """
