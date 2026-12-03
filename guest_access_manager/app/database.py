@@ -112,6 +112,41 @@ def initialize_database():
         """)
 
 
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS suites (
+                suite_id TEXT PRIMARY KEY,
+                building TEXT NOT NULL,
+                floor INTEGER NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS rooms (
+                room_id TEXT PRIMARY KEY,
+                suite_id TEXT NOT NULL,
+                room_number INTEGER NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                UNIQUE(suite_id, room_number),
+                FOREIGN KEY(suite_id)
+                    REFERENCES suites(suite_id)
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS doors (
+                door_id TEXT PRIMARY KEY,
+                suite_id TEXT NOT NULL,
+                door_name TEXT NOT NULL,
+                entity_id TEXT NOT NULL UNIQUE,
+                door_type TEXT NOT NULL
+                    CHECK(door_type IN ('private', 'common')),
+                enabled INTEGER NOT NULL DEFAULT 0,
+                FOREIGN KEY(suite_id)
+                    REFERENCES suites(suite_id)
+            )
+        """)
+
 from datetime import datetime
 
 def save_reservation(
