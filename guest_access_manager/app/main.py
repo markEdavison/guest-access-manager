@@ -925,7 +925,37 @@ fetch("reservations")
             const editButton = document.createElement("button");
             editButton.textContent = "Edit";
             editButton.type = "button";
-            editButton.disabled = true;
+            
+            editButton.disabled = reservation.status !== "Pending";
+
+            editButton.addEventListener("click", () => {
+                const form = document.getElementById("reservation-form");
+
+                document.getElementById("reservation-id").value =
+                    reservation.id;
+
+                const fields = [
+                    "reservation_number",
+                    "guest_name",
+                    "guest_email",
+                    "checkin",
+                    "checkout",
+                    "room"
+                ];
+
+                fields.forEach(name => {
+                    form.elements.namedItem(name).value =
+                        reservation[name] ?? "";
+                });
+
+               form.action = "update-reservation";
+
+                document.getElementById("reservation-submit").textContent =
+                    "Update Reservation";
+
+                form.scrollIntoView({ behavior: "smooth" });
+            });
+
 
             const cancelButton = document.createElement("button");
             cancelButton.textContent = "Cancel";
