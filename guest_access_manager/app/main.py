@@ -928,13 +928,29 @@ checkout.value = `${checkoutYear}-${checkoutMonth}-${checkoutDay}T11:30`;
 
 <h3>Property Configuration</h3>
 
-<p>
-    <a href="configuration-summary" target="_blank">
-        View Configuration Summary
-    </a>
-</p>
+<pre id="configuration-summary">Loading configuration...</pre>
+
+<script>
+fetch("configuration-summary")
+    .then(response => {
+        if (!response.ok) {
+            throw new Error("HTTP " + response.status);
+        }
+        return response.json();
+    })
+    .then(data => {
+        document.getElementById("configuration-summary")
+            .textContent = JSON.stringify(data, null, 2);
+    })
+    .catch(error => {
+        document.getElementById("configuration-summary")
+            .textContent = "Unable to load: " + error.message;
+    });
+</script>
 
 <hr>
+
+
 <h3>Saved Reservations</h3>
 
 <div id="saved-reservations">
