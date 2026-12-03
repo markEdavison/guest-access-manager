@@ -268,9 +268,11 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                         reservation["guest_email"],
                         reservation["checkin"],
                         reservation["checkout"],
-                        reservation["room"]
+                        selected_rooms
                     )
-
+            except ValueError as error:
+                self.send_error(400, str(error))
+                return
             except sqlite3.IntegrityError:
                 self.send_error(409, "Reservation number already exists")
                 return
