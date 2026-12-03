@@ -247,3 +247,41 @@ def cancel_reservation(reservation_id):
             return cursor.rowcount == 1
     finally:
         connection.close()
+
+def update_reservation(
+    reservation_id,
+    reservation_number,
+    guest_name,
+    guest_email,
+    checkin,
+    checkout,
+    room
+):
+    connection = get_connection()
+
+    try:
+        with connection:
+            cursor = connection.execute("""
+                UPDATE reservations
+                SET reservation_number = ?,
+                    guest_name = ?,
+                    guest_email = ?,
+                    checkin = ?,
+                    checkout = ?,
+                    room = ?
+                WHERE id = ?
+                AND status = 'Pending'
+                AND pin IS NULL
+            """, (
+                reservation_number,
+                guest_name,
+                guest_email,
+                checkin,
+                checkout,
+                room,
+                reservation_id
+            ))
+
+            return cursor.rowcount == 1
+    finally:
+        connection.close()
