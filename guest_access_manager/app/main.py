@@ -928,7 +928,37 @@ fetch("reservations")
             const cancelButton = document.createElement("button");
             cancelButton.textContent = "Cancel";
             cancelButton.type = "button";
-            cancelButton.disabled = true;
+
+            cancelButton.disabled = reservation.status !== "Pending";
+
+            cancelButton.addEventListener("click", () => {
+                if (!confirm(
+                    "Cancel reservation " +
+                    reservation.reservation_number + "?"
+                )) {
+                    return;
+                }
+
+            const form = document.createElement("form");
+            form.method = "POST";
+            form.action = "cancel-reservation";
+
+            const fields = {
+                reservation_id: reservation.id,
+                csrf_token: "{{CSRF_TOKEN}}"
+            };
+
+            Object.entries(fields).forEach(([name, value]) => {
+                const input = document.createElement("input");
+                input.type = "hidden";
+                input.name = name;
+                input.value = value;
+                form.appendChild(input);
+            });
+        
+            document.body.appendChild(form);
+            form.submit();
+        });
             cancelButton.style.marginLeft = "8px";
 
             actions.appendChild(editButton);
