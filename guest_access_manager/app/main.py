@@ -247,6 +247,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                         self.send_error(400, "Invalid reservation ID")
                         return
 
+
                     updated = update_reservation(
                         reservation_id,
                         reservation["reservation_number"],
@@ -254,7 +255,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                         reservation["guest_email"],
                         reservation["checkin"],
                         reservation["checkout"],
-                        reservation["room"]
+                        selected_rooms
                     )
 
                     if not updated:
