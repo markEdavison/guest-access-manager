@@ -813,7 +813,8 @@ fetch("reservations")
 
         const headers = [
             "Reservation", "Guest Name", "Email",
-            "Room", "Check-in", "Checkout", "Status"
+            "Room", "Check-in", "Checkout", "Status",
+            "Actions"
         ];
 
         const headerRow = table.insertRow();
