@@ -188,6 +188,20 @@ def initialize_database():
                 int(suite_id[1])
             ))
 
+        for suite_id in suite_ids:
+            for room_number in range(1, 5):
+                room_id = f"{suite_id}-{room_number}"
+
+                connection.execute("""
+                    INSERT OR IGNORE INTO rooms
+                    (room_id, suite_id, room_number)
+                    VALUES (?, ?, ?)
+                """, (
+                    room_id,
+                    suite_id,
+                    room_number
+                ))
+
 from datetime import datetime
 
 def save_reservation(
