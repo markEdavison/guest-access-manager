@@ -285,3 +285,33 @@ def update_reservation(
             return cursor.rowcount == 1
     finally:
         connection.close()
+
+def has_reservation_conflict(
+    room,
+    checkin,
+    checkout,
+    exclude_id=None
+):
+    connection = get_connection()
+
+    try:
+        row = connection.execute("""
+            SELECT id
+            FROM reservations
+            WHERE room = ?
+            AND status NOT IN ('Cancelled', 'Completed')
+            AND checkin < ?
+            AND checkout > ?
+            AND (? IS NULL OR id != ?)
+            LIMIT 1
+        """, (
+            room,
+            checkout,
+            checkin,
+            exclude_id,
+            exclude_id
+        )).fetchone()
+
+        return row is not None
+    finally:
+        connection.close()
