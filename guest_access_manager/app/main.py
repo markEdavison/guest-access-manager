@@ -926,7 +926,15 @@ checkout.value = `${checkoutYear}-${checkoutMonth}-${checkoutDay}T11:30`;
 
 </script>
 
+<h3>Property Configuration</h3>
 
+<p>
+    <a href="configuration-summary" target="_blank">
+        View Configuration Summary
+    </a>
+</p>
+
+<hr>
 <h3>Saved Reservations</h3>
 
 <div id="saved-reservations">
