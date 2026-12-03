@@ -167,14 +167,33 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             ):
                 self.send_error(403, "Invalid security token")
                 return
+
             fields = (
                 "reservation_number",
                 "guest_name",
                 "guest_email",
                 "checkin",
-                "checkout",
-                "room"
+                "checkout"
             )
+
+            selected_rooms = list(dict.fromkeys(
+                form.get("rooms", [])
+            ))
+
+            if not selected_rooms or len(selected_rooms) > 32:
+                self.send_error(400, "Select between 1 and 32 rooms")
+                return
+
+            valid_rooms = {
+                room["room_id"] for room in get_rooms()
+            }
+
+            if any(
+                room not in valid_rooms
+                for room in selected_rooms
+            ):
+                self.send_error(400, "Invalid room selection")
+                return
 
             if any(
                 len(form.get(field, [])) != 1
@@ -313,7 +332,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 form = parse_qs(
                     body.decode("utf-8"),
                     keep_blank_values=True,
-                    max_num_fields=10
+                    max_num_fields=50
                 )
                 submitted_tokens = form.get("csrf_token", [])
             except (UnicodeDecodeError, ValueError):
@@ -933,9 +952,29 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     <input type="datetime-local" name="checkout" required>
 
     <label>Assigned Room</label>
-    <select name="room">
-        <option value="A101">A101</option>
-    </select>
+
+    <div id="room-selection">
+
+        <label>
+            <input type="checkbox" id="select-all-rooms">
+            Select Entire Property
+        </label>
+   
+        <div id="suite-room-list">
+            Loading rooms...
+        </div>
+    
+        <p>
+            Rooms selected:
+            <strong id="selected-room-count">0</strong>
+            of 32
+        </p>
+
+        <button type="button" id="clear-room-selection">
+            Clear Selection
+        </button>
+
+    </div>
 
     <button type="submit" id="reservation-submit">Save Reservation</button>
     <p id="reservation-message">Enter reservation details and click Save Reservation.</p>
@@ -962,11 +1001,152 @@ checkout.value = `${checkoutYear}-${checkoutMonth}-${checkoutDay}T11:30`;
 
 </script>
 
+<script>
+fetch("rooms")
+    .then(response => {
+        if (!response.ok) {
+            throw new Error("Unable to retrieve rooms");
+        }
+        return response.json();
+    })
+    .then(data => {
+        const container =
+            document.getElementById("suite-room-list");
+
+        container.replaceChildren();
+
+        const suites = {};
+
+        data.rooms.forEach(room => {
+            if (!suites[room.suite_id]) {
+                suites[room.suite_id] = [];
+            }
+
+            suites[room.suite_id].push(room);
+        });
+
+        Object.entries(suites).forEach(([suite, rooms]) => {
+            const group = document.createElement("fieldset");
+
+            const legend = document.createElement("legend");
+            legend.textContent = "Suite " + suite;
+
+group.appendChild(legend);
+
+const suiteLabel = document.createElement("label");
+suiteLabel.style.marginRight = "20px";
+suiteLabel.style.fontWeight = "bold";
+
+const suiteCheckbox = document.createElement("input");
+suiteCheckbox.type = "checkbox";
+suiteCheckbox.className = "suite-checkbox";
+
+suiteCheckbox.addEventListener("change", () => {
+    group.querySelectorAll(".room-checkbox")
+        .forEach(checkbox => {
+            checkbox.checked = suiteCheckbox.checked;
+        });
+
+    updateRoomSelection();
+});
+
+suiteLabel.appendChild(suiteCheckbox);
+suiteLabel.appendChild(
+    document.createTextNode(" Select Entire Suite")
+);
+
+group.appendChild(suiteLabel);
+
+rooms.forEach(room => {
+                const label = document.createElement("label");
+                label.style.marginRight = "20px";
+
+                const checkbox = document.createElement("input");
+                checkbox.type = "checkbox";
+                checkbox.name = "rooms";
+                checkbox.value = room.room_id;
+                checkbox.className = "room-checkbox";
+                checkbox.addEventListener("change", updateRoomSelection);
+                label.appendChild(checkbox);
+                label.appendChild(document.createTextNode(
+                    " Room " + room.room_number
+                ));
+
+                group.appendChild(label);
+            });
+
+            container.appendChild(group);
+        });
+    })
+    .catch(error => {
+        document.getElementById("suite-room-list")
+            .textContent = error.message;
+    });
+</script>
+
+
 <h3>Available Room Configuration</h3>
 
 <div id="configured-rooms">Loading rooms...</div>
 
 <script>
+
+function updateRoomSelection() {
+    const rooms = document.querySelectorAll(".room-checkbox");
+    const selected = document.querySelectorAll(
+        ".room-checkbox:checked"
+    );
+
+    document.getElementById("selected-room-count")
+        .textContent = selected.length;
+
+    document.querySelectorAll(".suite-checkbox")
+        .forEach(checkbox => {
+            const group = checkbox.closest("fieldset");
+
+            const total = group.querySelectorAll(
+                ".room-checkbox"
+            ).length;
+
+            const checked = group.querySelectorAll(
+                ".room-checkbox:checked"
+            ).length;
+
+            checkbox.checked = total > 0 && checked === total;
+            checkbox.indeterminate = checked > 0 && checked < total;
+        });
+
+    const selectAll = document.getElementById("select-all-rooms");
+
+    selectAll.checked =
+        rooms.length > 0 && selected.length === rooms.length;
+
+    selectAll.indeterminate =
+        selected.length > 0 && selected.length < rooms.length;
+}
+
+document.getElementById("select-all-rooms")
+    .addEventListener("change", event => {
+        document.querySelectorAll(".room-checkbox")
+            .forEach(checkbox => {
+                checkbox.checked = event.target.checked;
+            });
+
+        updateRoomSelection();
+    });
+
+document.getElementById("clear-room-selection")
+    .addEventListener("click", () => {
+        document.querySelectorAll(".room-checkbox")
+            .forEach(checkbox => {
+                checkbox.checked = false;
+            });
+
+        updateRoomSelection();
+    });
+
+
+
 fetch("rooms")
     .then(response => {
         if (!response.ok) {
