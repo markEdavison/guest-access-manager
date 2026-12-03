@@ -401,6 +401,7 @@ def cancel_reservation(reservation_id):
     finally:
         connection.close()
 
+
 def update_reservation(
     reservation_id,
     reservation_number,
@@ -408,37 +409,122 @@ def update_reservation(
     guest_email,
     checkin,
     checkout,
-    room
+    selected_rooms
 ):
+    selected_rooms = list(dict.fromkeys(selected_rooms))
+
+    if not selected_rooms or len(selected_rooms) > 32:
+        raise ValueError("Select between 1 and 32 rooms.")
+
     connection = get_connection()
 
     try:
         with connection:
-            cursor = connection.execute("""
+            connection.execute("BEGIN IMMEDIATE")
+
+            existing = connection.execute("""
+                SELECT id
+                FROM reservations
+                WHERE id = ?
+                AND status = 'Pending'
+                AND pin IS NULL
+            """, (reservation_id,)).fetchone()
+
+            if not existing:
+                return False
+
+            valid_rooms = {
+                row[0] for row in connection.execute("""
+                    SELECT r.room_id
+                    FROM rooms AS r
+                    JOIN suites AS s
+                        ON s.suite_id = r.suite_id
+                    WHERE r.enabled = 1
+                    AND s.enabled = 1
+                """)
+            }
+
+            if any(
+                room not in valid_rooms
+                for room in selected_rooms
+            ):
+                raise ValueError("Invalid room selection.")
+
+            conflict = has_reservation_conflict(
+                connection,
+                selected_rooms,
+                checkin,
+                checkout,
+                exclude_id=reservation_id
+            )
+
+            if conflict:
+                raise ValueError(
+                    f"Room {conflict} is already reserved."
+                )
+
+            required_doors = get_required_doors(
+                connection,
+                selected_rooms
+            )
+
+            programmed = connection.execute("""
+                SELECT id
+                FROM reservation_doors
+                WHERE reservation_id = ?
+                AND programming_status != 'Pending'
+                LIMIT 1
+            """, (reservation_id,)).fetchone()
+
+            if programmed:
+                return False
+
+            connection.execute("""
                 UPDATE reservations
                 SET reservation_number = ?,
                     guest_name = ?,
                     guest_email = ?,
                     checkin = ?,
                     checkout = ?,
-                    room = ?
+                    room = NULL
                 WHERE id = ?
-                AND status = 'Pending'
-                AND pin IS NULL
             """, (
                 reservation_number,
                 guest_name,
                 guest_email,
                 checkin,
                 checkout,
-                room,
                 reservation_id
             ))
 
-            return cursor.rowcount == 1
+            connection.execute("""
+                DELETE FROM reservation_rooms
+                WHERE reservation_id = ?
+            """, (reservation_id,))
+
+            connection.execute("""
+                DELETE FROM reservation_doors
+                WHERE reservation_id = ?
+            """, (reservation_id,))
+
+            for room_id in selected_rooms:
+                connection.execute("""
+                    INSERT INTO reservation_rooms
+                    (reservation_id, room_id)
+                    VALUES (?, ?)
+                """, (reservation_id, room_id))
+
+            for door_id in required_doors:
+                connection.execute("""
+                    INSERT INTO reservation_doors
+                    (reservation_id, door_id)
+                    VALUES (?, ?)
+                """, (reservation_id, door_id))
+
+            return True
+
     finally:
         connection.close()
-
 
 def has_reservation_conflict(
     connection,
