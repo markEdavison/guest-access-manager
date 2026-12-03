@@ -842,6 +842,21 @@ fetch("reservations")
                 const cell = row.insertCell();
                 cell.textContent = value ?? "";
             });
+            const actions = row.insertCell();
+
+            const editButton = document.createElement("button");
+            editButton.textContent = "Edit";
+            editButton.type = "button";
+            editButton.disabled = true;
+
+            const cancelButton = document.createElement("button");
+            cancelButton.textContent = "Cancel";
+            cancelButton.type = "button";
+            cancelButton.disabled = true;
+            cancelButton.style.marginLeft = "8px";
+
+            actions.appendChild(editButton);
+            actions.appendChild(cancelButton);            
         });
 
         container.appendChild(table);
