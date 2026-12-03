@@ -118,7 +118,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             self.end_headers()
             return
             
-        if self.path == "/save-reservation":
+        if self.path in ("/save-reservation", "/update-reservation"):
             from http.cookies import SimpleCookie
 
             cookies = SimpleCookie()
