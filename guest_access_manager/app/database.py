@@ -159,6 +159,19 @@ def initialize_database():
             )
         """)
 
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS reservation_rooms (
+                reservation_id INTEGER NOT NULL,
+                room_id TEXT NOT NULL,
+                PRIMARY KEY(reservation_id, room_id),
+                FOREIGN KEY(reservation_id)
+                    REFERENCES reservations(id)
+                    ON DELETE CASCADE,
+                FOREIGN KEY(room_id)
+                    REFERENCES rooms(room_id)
+            )
+        """)
+
         suite_ids = (
             "A101", "A102", "A201", "A202",
             "B101", "B102", "B201", "B202"
@@ -174,19 +187,6 @@ def initialize_database():
                 suite_id[0],
                 int(suite_id[1])
             ))
-
-        connection.execute("""
-            CREATE TABLE IF NOT EXISTS reservation_rooms (
-                reservation_id INTEGER NOT NULL,
-                room_id TEXT NOT NULL,
-                PRIMARY KEY(reservation_id, room_id),
-                FOREIGN KEY(reservation_id)
-                    REFERENCES reservations(id)
-                    ON DELETE CASCADE,
-                FOREIGN KEY(room_id)
-                    REFERENCES rooms(room_id)
-            )
-        """)
 
 from datetime import datetime
 
