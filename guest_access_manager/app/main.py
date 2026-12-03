@@ -1191,6 +1191,115 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                     background: #345675;
                 }
 
+                .reservation-grid {
+                    display: grid;
+                    grid-template-columns:
+                        repeat(auto-fit, minmax(240px, 1fr));
+                    gap: 20px;
+                    margin-bottom: 24px;
+                }
+
+                .form-field {
+                    display: flex;
+                    flex-direction: column;
+                    gap: 8px;
+                    min-width: 0;
+                }
+
+                .form-field label {
+                    font-size: 13px;
+                    font-weight: 600;
+                    color: #475569;
+                }
+
+                .form-field input {
+                    width: 100%;
+                    min-height: 42px;
+                }
+
+                #reservation-form {
+                    padding: 24px;
+                }
+
+                #reservation-form h3 {
+                    font-size: 17px;
+                    margin: 24px 0 18px;
+                    padding-bottom: 10px;
+                    border-bottom: 1px solid #e2e8f0;
+                }
+
+                #reservation-form h3:first-of-type {
+                    margin-top: 0;
+                }
+
+                #suite-room-list {
+                    grid-template-columns:
+                        repeat(auto-fit, minmax(280px, 1fr));
+                    gap: 16px;
+                }
+
+                #suite-room-list fieldset {
+                    background: #f8fafc;
+                    padding: 16px;
+                    margin: 0;
+                    min-width: 0;
+                }
+
+                .room-option {
+                    display: inline-flex;
+                    align-items: center;
+                    gap: 8px;
+                    background: white;
+                    border: 1px solid #cbd5e1;
+                    border-radius: 6px;
+                    padding: 10px 12px;
+                    margin: 6px 6px 0 0;
+                    cursor: pointer;
+                    white-space: nowrap;
+                }
+
+                .room-option:hover {
+                    background: #e8f1fa;
+                    border-color: #397bb6;
+                }
+
+                .room-option:has(input:checked) {
+                    background: #dbeafe;
+                    border-color: #397bb6;
+                    color: #194d80;
+                }
+
+                .room-option input {
+                    width: 18px;
+                    height: 18px;
+                    margin: 0;
+                }
+
+                .secondary-button {
+                    background: white;
+                    color: #475569;
+                    border: 1px solid #cbd5e1;
+                    margin-left: 10px;
+                }
+
+                .secondary-button:hover {
+                    background: #e2e8f0;
+                    color: #172d46;
+                }
+
+                #reservation-submit,
+                #reservation-reset {
+                    margin-top: 20px;
+                    min-width: 140px;
+                    padding: 12px 20px;
+                }
+
+                #reservation-message {
+                    color: #64748b;
+                    font-size: 13px;
+                    margin-top: 14px;
+                }
+
             </style>
         </head>
         <body>
@@ -1248,33 +1357,51 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             </section>
 
             <section id="page-new-reservation" class="page-section">
-                <h2>New Guest Reservation</h2>
+                <h2 id="reservation-heading">New Guest Reservation</h2>
 
-<form id="reservation-form" method="POST" action="save-reservation">
-    <input type="hidden" name="reservation_id" id="reservation-id" value="">
-    <input
-    type="hidden"
-    name="csrf_token"
-    value="{{CSRF_TOKEN}}"
-    >
-    <label>Guest Name</label>
-    <input type="text" name="guest_name" required>
+                <form id="reservation-form" method="POST" action="save-reservation">
 
-    <label>Guest Email</label>
-    <input type="email" name="guest_email" required>
+                    <input type="hidden" name="reservation_id" id="reservation-id" value="">
+                    <input type="hidden" name="csrf_token" value="{{CSRF_TOKEN}}">
 
-    <label>Reservation Number</label>
-    <input type="text" name="reservation_number" required>
+                    <h3>Guest Information</h3>
 
-    <label>Check-in Date and Time</label>
-    <input type="datetime-local" name="checkin" id="checkin" required>
+                    <div class="reservation-grid">
+                        <div class="form-field">
+                            <label>Guest Name</label>
+                            <input type="text" name="guest_name" required>
+                        </div>
 
-    <label>Checkout Date and Time</label>
-    <input type="datetime-local" name="checkout" required>
+                        <div class="form-field">
+                            <label>Guest Email</label>
+                            <input type="email" name="guest_email" required>
+                        </div>
 
-    <label>Assigned Room</label>
+                        <div class="form-field">
+                            <label>Reservation Number</label>
+                            <input type="text" name="reservation_number" required>
+                        </div>
+                    </div>
 
-    <div id="room-selection">
+                    <h3>Stay Details</h3>
+
+                    <div class="reservation-grid">
+                        <div class="form-field">
+                            <label>Check-in Date and Time</label>
+                            <input type="datetime-local" name="checkin" id="checkin" required>
+                        </div>
+
+                        <div class="form-field">
+                            <label>Checkout Date and Time</label>
+                            <input type="datetime-local" name="checkout" required>
+                        </div>
+                    </div>
+
+                    <h3>Room Assignment</h3>
+                    <p>Select one or more rooms for this reservation.</p>
+
+                    <div id="room-selection">
+
 
         <label>
             <input type="checkbox" id="select-all-rooms">
@@ -1298,7 +1425,10 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     </div>
 
     <button type="submit" id="reservation-submit">Save Reservation</button>
-    <p id="reservation-message">Enter reservation details and click Save Reservation.</p>
+    <button type="button" id="reservation-reset" class="secondary-button">
+        Clear Form
+    </button>
+<p id="reservation-message">Enter reservation details and click Save Reservation.</p>
 </form>
             </section>
 <script>
@@ -1380,8 +1510,7 @@ group.appendChild(suiteLabel);
 
 rooms.forEach(room => {
                 const label = document.createElement("label");
-                label.style.marginRight = "20px";
-
+                label.className = "room-option";
                 const checkbox = document.createElement("input");
                 checkbox.type = "checkbox";
                 checkbox.name = "rooms";
@@ -1658,6 +1787,15 @@ fetch("reservations")
 
                 form.action = "update-reservation";
 
+                document.getElementById("reservation-heading").textContent =
+                    "Edit Guest Reservation";
+
+                document.getElementById("reservation-reset").textContent =
+                    "Cancel Editing";
+
+                document.getElementById("reservation-message").textContent =
+                    "Modify the reservation details and click Update Reservation.";
+
                 document.getElementById("reservation-submit").textContent =
                     "Update Reservation";
 
@@ -1820,6 +1958,39 @@ fetch("a101-status")
             </section>
 
             <script>
+
+                function resetReservationForm() {
+                    const form = document.getElementById("reservation-form");
+
+                    form.reset();
+
+                    document.getElementById("reservation-id").value = "";
+
+                    form.action = "save-reservation";
+
+                    document.getElementById("reservation-heading").textContent =
+                        "New Guest Reservation";
+
+                    document.getElementById("reservation-submit").textContent =
+                        "Save Reservation";
+
+                    document.getElementById("reservation-reset").textContent =
+                        "Clear Form";
+
+                    document.getElementById("reservation-message").textContent =
+                        "Enter reservation details and click Save Reservation.";
+
+                    document.querySelectorAll(".room-checkbox")
+                        .forEach(checkbox => {
+                            checkbox.checked = false;
+                        });
+
+                    updateRoomSelection();
+                }
+
+                document.getElementById("reservation-reset")
+                    .addEventListener("click", resetReservationForm);
+
                 function showPage(pageName) {
                     document.querySelectorAll(".page-section")
                         .forEach(section => {
