@@ -1195,6 +1195,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         </head>
         <body>
 
+
             <header class="app-header">
                 <div>
                     <h1>Guest Access Manager</h1>
@@ -1202,6 +1203,13 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                         Front Desk Management System
                     </div>
                 </div>
+
+                <form method="POST" action="logout" class="logout-form">
+                    <input type="hidden"
+                           name="csrf_token"
+                           value="{{CSRF_TOKEN}}">
+                    <button type="submit">Log Out</button>
+                </form>
             </header>
 
             <nav id="main-navigation">
@@ -1228,17 +1236,6 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 </button>
             </nav>
             
-<form method="POST" action="logout">
-    <input
-        type="hidden"
-        name="csrf_token"
-        value="{{CSRF_TOKEN}}"
-    >
-    <button type="submit">Log Out</button>
-</form>
-
-
-
             <section id="page-dashboard" class="page-section active">
                 <h2>Property Overview</h2>
                 <p>Welcome to Guest Access Manager.</p>
