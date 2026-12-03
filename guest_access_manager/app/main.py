@@ -315,7 +315,13 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             except sqlite3.IntegrityError:
                 self.send_error(409, "Reservation number already exists")
                 return
-            except sqlite3.Error:
+
+            except sqlite3.Error as error:
+                print(
+                    "DATABASE ERROR:",
+                    str(error),
+                    flush=True
+                )
                 self.send_error(500, "Unable to save reservation")
                 return
 
