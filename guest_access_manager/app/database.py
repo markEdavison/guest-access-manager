@@ -159,6 +159,22 @@ def initialize_database():
             )
         """)
 
+        suite_ids = (
+            "A101", "A102", "A201", "A202",
+            "B101", "B102", "B201", "B202"
+        )
+
+        for suite_id in suite_ids:
+            connection.execute("""
+                INSERT OR IGNORE INTO suites
+                (suite_id, building, floor)
+                VALUES (?, ?, ?)
+            """, (
+                suite_id,
+                suite_id[0],
+                int(suite_id[1])
+            ))
+
         connection.execute("""
             CREATE TABLE IF NOT EXISTS reservation_rooms (
                 reservation_id INTEGER NOT NULL,
