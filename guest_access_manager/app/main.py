@@ -41,7 +41,11 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         if content_length <= 0 or content_length > 4096:
             self.send_error(413, "Invalid request size")
             return
-
+            
+        if self.path == "/cancel-reservation":
+            self.send_error(501, "Cancellation not enabled yet")
+            return
+            
         if self.path == "/save-reservation":
             from http.cookies import SimpleCookie
 
