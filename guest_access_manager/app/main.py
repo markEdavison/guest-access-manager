@@ -14,6 +14,7 @@ def get_admin_settings():
 from database import initialize_database
 from database import get_connection
 from database import save_reservation
+from database import get_reservations
 
 from urllib.parse import parse_qs
 
