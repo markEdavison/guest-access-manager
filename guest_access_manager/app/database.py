@@ -202,6 +202,35 @@ def initialize_database():
                     room_number
                 ))
 
+        for suite_id in suite_ids:
+            door_names = ["Main", "1", "2", "3", "4"]
+
+            if suite_id[1] == "1":
+                door_names.extend(["3 out", "4 out"])
+
+            for door_name in door_names:
+                suffix = door_name.lower().replace(" ", "_")
+                door_id = f"{suite_id}_{suffix}"
+                entity_id = f"lock.{door_id.lower()}"
+
+                door_type = (
+                    "common" if door_name == "Main"
+                    else "private"
+                )
+
+                connection.execute("""
+                    INSERT OR IGNORE INTO doors
+                    (door_id, suite_id, door_name,
+                     entity_id, door_type)
+                    VALUES (?, ?, ?, ?, ?)
+                """, (
+                    door_id,
+                    suite_id,
+                    door_name,
+                    entity_id,
+                    door_type
+                ))
+
 from datetime import datetime
 
 def save_reservation(
