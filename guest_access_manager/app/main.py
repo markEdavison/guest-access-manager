@@ -1116,10 +1116,93 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                     display: block;
                 }
 
+                .stats-grid {
+                    display: grid;
+                    grid-template-columns:
+                        repeat(auto-fit, minmax(200px, 1fr));
+                    gap: 20px;
+                    margin: 20px 0;
+                }
+
+                .stat-card {
+                    background: white;
+                    border: 1px solid #dce3eb;
+                    border-left: 4px solid #397bb6;
+                    border-radius: 10px;
+                    padding: 24px;
+                    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.05);
+                }
+
+                .stat-label {
+                    font-size: 14px;
+                    font-weight: 500;
+                    color: #64748b;
+                    margin-bottom: 12px;
+                }
+
+                .stat-value {
+                    font-size: 36px;
+                    font-weight: 700;
+                    color: #172d46;
+                }
+
+                .app-header {
+                    display: flex;
+                    align-items: center;
+                    justify-content: space-between;
+                    gap: 20px;
+                    background: #172d46;
+                    color: white;
+                    padding: 22px 24px;
+                    margin: -24px -24px 24px;
+                }
+
+                .app-header h1 {
+                    background: none;
+                    padding: 0;
+                    margin: 0;
+                    font-size: 28px;
+                    font-weight: 600;
+                }
+
+                .app-subtitle {
+                    color: #b8c9dc;
+                    font-size: 13px;
+                    margin-top: 6px;
+                    letter-spacing: 0.5px;
+                }
+
+                .logout-form {
+                    background: transparent;
+                    border: none;
+                    padding: 0;
+                    margin: 0;
+                }
+
+                .logout-form button {
+                    background: transparent;
+                    border: 1px solid #7890aa;
+                    color: white;
+                    padding: 9px 18px;
+                    white-space: nowrap;
+                }
+
+                .logout-form button:hover {
+                    background: #345675;
+                }
+
             </style>
         </head>
         <body>
-            <h1>Guest Access Manager</h1>
+
+            <header class="app-header">
+                <div>
+                    <h1>Guest Access Manager</h1>
+                    <div class="app-subtitle">
+                        Front Desk Management System
+                    </div>
+                </div>
+            </header>
 
             <nav id="main-navigation">
                 <button type="button" data-page="dashboard">
@@ -1162,7 +1245,9 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
 
                 <h3>Property Configuration</h3>
 
-                <pre id="configuration-summary">Loading configuration...</pre>
+                <div id="configuration-summary" class="stats-grid">
+                     Loading configuration...
+                </div>
             </section>
 
             <section id="page-new-reservation" class="page-section">
@@ -1426,8 +1511,6 @@ fetch("rooms")
     });
 </script>
 
-<hr>
-
 <script>
 fetch("configuration-summary")
     .then(response => {
@@ -1437,18 +1520,41 @@ fetch("configuration-summary")
         return response.json();
     })
     .then(data => {
-        document.getElementById("configuration-summary")
-            .textContent = JSON.stringify(data, null, 2);
+        const container = document.getElementById(
+            "configuration-summary"
+        );
+
+        container.replaceChildren();
+
+        const statistics = [
+            ["Suites", data.suites],
+            ["Guest Rooms", data.rooms],
+            ["Configured Locks", data.doors],
+            ["Enabled Locks", data.enabled_doors]
+        ];
+
+        statistics.forEach(([label, value]) => {
+            const card = document.createElement("div");
+            card.className = "stat-card";
+
+            const heading = document.createElement("div");
+            heading.className = "stat-label";
+            heading.textContent = label;
+
+            const number = document.createElement("div");
+            number.className = "stat-value";
+            number.textContent = value ?? "Unavailable";
+
+            card.appendChild(heading);
+            card.appendChild(number);
+            container.appendChild(card);
+        });
     })
     .catch(error => {
         document.getElementById("configuration-summary")
             .textContent = "Unable to load: " + error.message;
     });
 </script>
-
-<hr>
-
-
 
             <section id="page-reservations" class="page-section">
                 <h2>Saved Reservations</h2>
@@ -1715,8 +1821,6 @@ fetch("a101-status")
                 <p>Database: Local SQLite</p>
                 <p>Lock integration: Schlage Wi-Fi</p>
             </section>
-
-            <p>A101 pilot: Existing Home Assistant scripts unchanged</p>
 
             <script>
                 function showPage(pageName) {
