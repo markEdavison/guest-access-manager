@@ -152,7 +152,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 form = parse_qs(
                     body.decode("utf-8"),
                     keep_blank_values=True,
-                    max_num_fields=10
+                    max_num_fields=50
                 )
                 submitted_tokens = form.get("csrf_token", [])
             except (UnicodeDecodeError, ValueError):
@@ -179,6 +179,13 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             selected_rooms = list(dict.fromkeys(
                 form.get("rooms", [])
             ))
+
+            print(
+                "ROOM DEBUG:",
+                "Form fields:", list(form.keys()),
+                "Selected rooms:", selected_rooms,
+                flush=True
+            )
 
             if not selected_rooms or len(selected_rooms) > 32:
                 self.send_error(400, "Select between 1 and 32 rooms")
