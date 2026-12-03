@@ -485,3 +485,31 @@ def get_configuration_summary():
         }
     finally:
         connection.close()
+
+def get_rooms():
+    connection = get_connection()
+
+    try:
+        rows = connection.execute("""
+            SELECT
+                r.room_id,
+                r.suite_id,
+                r.room_number,
+                r.enabled,
+                s.building,
+                s.floor
+            FROM rooms AS r
+            JOIN suites AS s
+                ON s.suite_id = r.suite_id
+            WHERE r.enabled = 1
+            AND s.enabled = 1
+            ORDER BY
+                s.building,
+                s.floor,
+                r.suite_id,
+                r.room_number
+        """).fetchall()
+
+        return [dict(row) for row in rows]
+    finally:
+        connection.close()
