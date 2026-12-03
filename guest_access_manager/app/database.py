@@ -461,3 +461,27 @@ def has_reservation_conflict(
         return row is not None
     finally:
         connection.close()
+
+def get_configuration_summary():
+    connection = get_connection()
+
+    try:
+        return {
+            "suites": connection.execute(
+                "SELECT COUNT(*) FROM suites"
+            ).fetchone()[0],
+            "rooms": connection.execute(
+                "SELECT COUNT(*) FROM rooms"
+            ).fetchone()[0],
+            "doors": connection.execute(
+                "SELECT COUNT(*) FROM doors"
+            ).fetchone()[0],
+            "room_door_mappings": connection.execute(
+                "SELECT COUNT(*) FROM room_doors"
+            ).fetchone()[0],
+            "enabled_doors": connection.execute(
+                "SELECT COUNT(*) FROM doors WHERE enabled = 1"
+            ).fetchone()[0]
+        }
+    finally:
+        connection.close()
