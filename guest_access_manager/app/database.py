@@ -159,6 +159,19 @@ def initialize_database():
             )
         """)
 
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS reservation_rooms (
+                reservation_id INTEGER NOT NULL,
+                room_id TEXT NOT NULL,
+                PRIMARY KEY(reservation_id, room_id),
+                FOREIGN KEY(reservation_id)
+                    REFERENCES reservations(id)
+                    ON DELETE CASCADE,
+                FOREIGN KEY(room_id)
+                    REFERENCES rooms(room_id)
+            )
+        """)
+
 from datetime import datetime
 
 def save_reservation(
