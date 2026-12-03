@@ -781,7 +781,77 @@ checkout.value = `${checkoutYear}-${checkoutMonth}-${checkoutDay}T11:30`;
 
 </script>
 
-            <p>Reservation : Not configured</p>
+
+<h3>Saved Reservations</h3>
+
+<div id="saved-reservations">
+    Loading reservations...
+</div>
+
+<script>
+fetch("reservations")
+    .then(response => {
+        if (!response.ok) {
+            throw new Error("Request failed");
+        }
+        return response.json();
+    })
+    .then(data => {
+        const container = document.getElementById("saved-reservations");
+        container.replaceChildren();
+
+        if (!data.reservations || data.reservations.length === 0) {
+            container.textContent = "No saved reservations.";
+            return;
+        }
+
+        const table = document.createElement("table");
+        table.style.width = "100%";
+        table.style.borderCollapse = "collapse";
+        table.setAttribute("border", "1");
+        table.setAttribute("cellpadding", "8");
+
+        const headers = [
+            "Reservation", "Guest Name", "Email",
+            "Room", "Check-in", "Checkout", "Status"
+        ];
+
+        const headerRow = table.insertRow();
+
+        headers.forEach(header => {
+            const cell = document.createElement("th");
+            cell.textContent = header;
+            headerRow.appendChild(cell);
+        });
+
+        data.reservations.forEach(reservation => {
+            const row = table.insertRow();
+
+            const values = [
+                reservation.reservation_number,
+                reservation.guest_name,
+                reservation.guest_email,
+                reservation.room,
+                reservation.checkin,
+                reservation.checkout,
+                reservation.status
+            ];
+
+            values.forEach(value => {
+                const cell = row.insertCell();
+                cell.textContent = value ?? "";
+            });
+        });
+
+        container.appendChild(table);
+    })
+    .catch(() => {
+        document.getElementById("saved-reservations").textContent =
+            "Unable to load saved reservations.";
+    });
+</script>
+
+<hr>
 <p>Schlage lock connection: Connected to Home Assistant</p>
 <p>A101 lock status: <span id="a101-state">Checking...</span></p>
 <h3>A101 Programmed Codes</h3>
