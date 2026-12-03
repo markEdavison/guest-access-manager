@@ -544,6 +544,41 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 self.send_error(502, "Unable to read A101 status")
             return
 
+        if self.path == "/reservations":
+            from http.cookies import SimpleCookie
+            from sessions import get_session_user
+
+            cookies = SimpleCookie()
+
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+                session = cookies.get("gam_session")
+                token = session.value if session else None
+            except Exception:
+                token = None
+
+            if get_session_user(token) is None:
+                self.send_error(403, "Staff login required")
+                return
+
+            try:
+                reservations = get_reservations()
+                data = json.dumps({
+                    "reservations": reservations
+                }).encode("utf-8")
+            except Exception:
+                self.send_error(500, "Unable to retrieve reservations")
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+
         if self.path == "/check-test-reservation":
             from http.cookies import SimpleCookie
             from sessions import get_session_user
