@@ -180,13 +180,6 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 form.get("rooms", [])
             ))
 
-            print(
-                "ROOM DEBUG:",
-                "Form fields:", list(form.keys()),
-                "Selected rooms:", selected_rooms,
-                flush=True
-            )
-
             if not selected_rooms or len(selected_rooms) > 32:
                 self.send_error(400, "Select between 1 and 32 rooms")
                 return
