@@ -363,8 +363,10 @@ def save_reservation(reservation_number, guest_name, guest_email,
         )
         return cursor.lastrowid
 
+
 def get_reservations():
     connection = get_connection()
+
     try:
         rows = connection.execute("""
             SELECT
@@ -380,7 +382,32 @@ def get_reservations():
             ORDER BY checkin ASC
         """).fetchall()
 
-        return [dict(row) for row in rows]
+        reservations = []
+
+        for row in rows:
+            reservation = dict(row)
+
+            assigned_rooms = connection.execute("""
+                SELECT room_id
+                FROM reservation_rooms
+                WHERE reservation_id = ?
+                ORDER BY room_id
+            """, (reservation["id"],)).fetchall()
+
+            reservation["rooms"] = [
+                item[0] for item in assigned_rooms
+            ]
+
+            reservation["door_count"] = connection.execute("""
+                SELECT COUNT(*)
+                FROM reservation_doors
+                WHERE reservation_id = ?
+            """, (reservation["id"],)).fetchone()[0]
+
+            reservations.append(reservation)
+
+        return reservations
+
     finally:
         connection.close()
 
