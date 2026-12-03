@@ -230,3 +230,20 @@ def get_reservations():
         return [dict(row) for row in rows]
     finally:
         connection.close()
+
+def cancel_reservation(reservation_id):
+    connection = get_connection()
+
+    try:
+        with connection:
+            cursor = connection.execute("""
+                UPDATE reservations
+                SET status = 'Cancelled'
+                WHERE id = ?
+                AND status = 'Pending'
+                AND pin IS NULL
+            """, (reservation_id,))
+
+            return cursor.rowcount == 1
+    finally:
+        connection.close()
