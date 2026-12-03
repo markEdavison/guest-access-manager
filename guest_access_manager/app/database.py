@@ -215,6 +215,7 @@ def get_reservations():
     try:
         rows = connection.execute("""
             SELECT
+                id,
                 reservation_number,
                 guest_name,
                 guest_email,
