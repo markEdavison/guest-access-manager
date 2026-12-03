@@ -348,22 +348,6 @@ def save_reservation(
     finally:
         connection.close()
 
-def save_reservation(reservation_number, guest_name, guest_email,
-                     checkin, checkout, room):
-    with get_connection() as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO reservations
-            (reservation_number, guest_name, guest_email,
-             checkin, checkout, room)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (reservation_number, guest_name, guest_email,
-             checkin, checkout, room)
-        )
-        return cursor.lastrowid
-
-
 def get_reservations():
     connection = get_connection()
 
