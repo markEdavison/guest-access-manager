@@ -209,3 +209,23 @@ def save_reservation(reservation_number, guest_name, guest_email,
              checkin, checkout, room)
         )
         return cursor.lastrowid
+
+def get_reservations():
+    connection = get_connection()
+    try:
+        rows = connection.execute("""
+            SELECT
+                reservation_number,
+                guest_name,
+                guest_email,
+                room,
+                checkin,
+                checkout,
+                status
+            FROM reservations
+            ORDER BY checkin ASC
+        """).fetchall()
+
+        return [dict(row) for row in rows]
+    finally:
+        connection.close()
