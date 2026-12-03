@@ -42,7 +42,49 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             self.send_error(413, "Invalid request size")
             return
             
+
         if self.path == "/cancel-reservation":
+            from http.cookies import SimpleCookie
+            from auth import verify_csrf_token
+
+            cookies = SimpleCookie()
+
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+                session = cookies.get("gam_session")
+                token = session.value if session else None
+            except Exception:
+                token = None
+
+            if get_session_user(token) is None:
+                self.send_error(403, "Staff login required")
+                return
+
+            csrf_cookie = cookies.get("gam_csrf")
+            expected_token = csrf_cookie.value if csrf_cookie else None
+
+            try:
+                body = self.rfile.read(content_length)
+                form = parse_qs(
+                    body.decode("utf-8"),
+                    keep_blank_values=True,
+                    max_num_fields=10
+                )
+                submitted_tokens = form.get("csrf_token", [])
+            except (UnicodeDecodeError, ValueError):
+                self.send_error(400, "Invalid cancellation request")
+                return
+
+            if (
+                not expected_token
+                or len(submitted_tokens) != 1
+                or not verify_csrf_token(
+                    submitted_tokens[0], expected_token
+                )
+            ):
+                self.send_error(403, "Invalid security token")
+                return
+
             self.send_error(501, "Cancellation not enabled yet")
             return
             
