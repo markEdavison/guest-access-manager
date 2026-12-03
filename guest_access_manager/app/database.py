@@ -260,86 +260,93 @@ def initialize_database():
 
 from datetime import datetime
 
+
 def save_reservation(
     reservation_number,
     guest_name,
     guest_email,
     checkin,
     checkout,
-    doors
+    selected_rooms
 ):
-    reservation_number = reservation_number.strip()
-    guest_name = guest_name.strip()
-    guest_email = guest_email.strip()
+    selected_rooms = list(dict.fromkeys(selected_rooms))
 
-    if not reservation_number or not guest_name or not guest_email:
-        raise ValueError("Reservation number, guest name, and email are required.")
+    if not selected_rooms or len(selected_rooms) > 32:
+        raise ValueError("Select between 1 and 32 rooms.")
 
-    if (
-        "@" not in guest_email
-        or guest_email.startswith("@")
-        or guest_email.endswith("@")
-    ):
-        raise ValueError("Enter a valid guest email address.")
+    connection = get_connection()
 
     try:
-        start = datetime.fromisoformat(checkin)
-        end = datetime.fromisoformat(checkout)
-    except (ValueError, TypeError):
-        raise ValueError("Invalid check-in or checkout date.")
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
 
-    if end <= start:
-        raise ValueError("Checkout must be after check-in.")
+            valid_rooms = {
+                row[0] for row in connection.execute("""
+                    SELECT r.room_id
+                    FROM rooms AS r
+                    JOIN suites AS s
+                        ON s.suite_id = r.suite_id
+                    WHERE r.enabled = 1
+                    AND s.enabled = 1
+                """)
+            }
 
-    doors = list(dict.fromkeys(doors))
+            if any(
+                room not in valid_rooms
+                for room in selected_rooms
+            ):
+                raise ValueError("Invalid room selection.")
 
-    if not doors:
-        raise ValueError("Select at least one room.")
+            conflict = has_reservation_conflict(
+                connection,
+                selected_rooms,
+                checkin,
+                checkout
+            )
 
-    # Only A101 is configured during the pilot.
-    allowed_doors = {"A101"}
+            if conflict:
+                raise ValueError(
+                    f"Room {conflict} is already reserved."
+                )
 
-    if any(door not in allowed_doors for door in doors):
-        raise ValueError("An assigned room is not configured.")
+            required_doors = get_required_doors(
+                connection,
+                selected_rooms
+            )
 
-    with get_connection() as connection:
-        existing = connection.execute(
-            "SELECT id FROM reservations WHERE reservation_number = ?",
-            (reservation_number,)
-        ).fetchone()
-
-        if existing:
-            raise ValueError("This reservation number already exists.")
-
-        cursor = connection.execute(
-            """
-            INSERT INTO reservations
-            (reservation_number, guest_name, guest_email,
-             checkin, checkout, status)
-            VALUES (?, ?, ?, ?, ?, 'Pending')
-            """,
-            (
+            cursor = connection.execute("""
+                INSERT INTO reservations
+                (reservation_number, guest_name, guest_email,
+                 checkin, checkout, status)
+                VALUES (?, ?, ?, ?, ?, 'Pending')
+            """, (
                 reservation_number,
                 guest_name,
                 guest_email,
                 checkin,
                 checkout
-            )
-        )
+            ))
 
-        reservation_id = cursor.lastrowid
+            reservation_id = cursor.lastrowid
 
-        for door in doors:
-            connection.execute(
-                """
-                INSERT INTO reservation_doors
-                (reservation_id, door_id)
-                VALUES (?, ?)
-                """,
-                (reservation_id, door)
-            )
+            for room_id in selected_rooms:
+                connection.execute("""
+                    INSERT INTO reservation_rooms
+                    (reservation_id, room_id)
+                    VALUES (?, ?)
+                """, (reservation_id, room_id))
 
-    return reservation_id
+            for door_id in required_doors:
+                connection.execute("""
+                    INSERT INTO reservation_doors
+                    (reservation_id, door_id)
+                    VALUES (?, ?)
+                """, (reservation_id, door_id))
+
+        return reservation_id
+
+    finally:
+        connection.close()
 
 def save_reservation(reservation_number, guest_name, guest_email,
                      checkin, checkout, room):
@@ -432,35 +439,39 @@ def update_reservation(
     finally:
         connection.close()
 
+
 def has_reservation_conflict(
-    room,
+    connection,
+    selected_rooms,
     checkin,
     checkout,
     exclude_id=None
 ):
-    connection = get_connection()
+    if not selected_rooms:
+        raise ValueError("Select at least one room.")
 
-    try:
-        row = connection.execute("""
-            SELECT id
-            FROM reservations
-            WHERE room = ?
-            AND status NOT IN ('Cancelled', 'Completed')
-            AND checkin < ?
-            AND checkout > ?
-            AND (? IS NULL OR id != ?)
-            LIMIT 1
-        """, (
-            room,
-            checkout,
-            checkin,
-            exclude_id,
-            exclude_id
-        )).fetchone()
+    placeholders = ",".join("?" for _ in selected_rooms)
 
-        return row is not None
-    finally:
-        connection.close()
+    row = connection.execute(f"""
+        SELECT rr.room_id
+        FROM reservation_rooms AS rr
+        JOIN reservations AS r
+            ON r.id = rr.reservation_id
+        WHERE rr.room_id IN ({placeholders})
+        AND r.status NOT IN ('Cancelled', 'Completed')
+        AND julianday(r.checkin) < julianday(?)
+        AND julianday(r.checkout) > julianday(?)
+        AND (? IS NULL OR r.id != ?)
+        LIMIT 1
+    """, (
+        *selected_rooms,
+        checkout,
+        checkin,
+        exclude_id,
+        exclude_id
+    )).fetchone()
+
+    return row[0] if row else None
 
 def get_configuration_summary():
     connection = get_connection()
@@ -513,3 +524,23 @@ def get_rooms():
         return [dict(row) for row in rows]
     finally:
         connection.close()
+
+def get_required_doors(connection, selected_rooms):
+    if not selected_rooms:
+        raise ValueError("Select at least one room.")
+
+    placeholders = ",".join("?" for _ in selected_rooms)
+
+    rows = connection.execute(f"""
+        SELECT DISTINCT d.door_id
+        FROM room_doors AS rd
+        JOIN doors AS d
+            ON d.door_id = rd.door_id
+        WHERE rd.room_id IN ({placeholders})
+        ORDER BY d.door_id
+    """, selected_rooms).fetchall()
+
+    if not rows:
+        raise ValueError("No doors configured for selected rooms.")
+
+    return [row[0] for row in rows]
