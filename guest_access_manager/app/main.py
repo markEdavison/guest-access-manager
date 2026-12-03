@@ -807,7 +807,8 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             
 <h2>New Guest Reservation</h2>
 
-<form method="POST" action="save-reservation">
+<form id="reservation-form" method="POST" action="save-reservation">
+    <input type="hidden" name="reservation_id" id="reservation-id" value="">
     <input
     type="hidden"
     name="csrf_token"
