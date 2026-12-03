@@ -209,15 +209,47 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
 
             import sqlite3
 
+
             try:
-                reservation_id = save_reservation(
-                    reservation["reservation_number"],
-                    reservation["guest_name"],
-                    reservation["guest_email"],
-                    reservation["checkin"],
-                    reservation["checkout"],
-                    reservation["room"]
-                )
+                if self.path == "/update-reservation":
+                    reservation_ids = form.get("reservation_id", [])
+
+                    if len(reservation_ids) != 1:
+                        self.send_error(400, "Invalid reservation ID")
+                        return
+
+                    try:
+                        reservation_id = int(reservation_ids[0])
+                        if reservation_id <= 0:
+                            raise ValueError()
+                    except ValueError:
+                        self.send_error(400, "Invalid reservation ID")
+                        return
+
+                    updated = update_reservation(
+                        reservation_id,
+                        reservation["reservation_number"],
+                        reservation["guest_name"],
+                        reservation["guest_email"],
+                        reservation["checkin"],
+                        reservation["checkout"],
+                        reservation["room"]
+                    )
+
+                    if not updated:
+                        self.send_error(409, "Reservation cannot be edited")
+                        return
+
+                else:
+                    reservation_id = save_reservation(
+                        reservation["reservation_number"],
+                        reservation["guest_name"],
+                        reservation["guest_email"],
+                        reservation["checkin"],
+                        reservation["checkout"],
+                        reservation["room"]
+                    )
+
             except sqlite3.IntegrityError:
                 self.send_error(409, "Reservation number already exists")
                 return
@@ -225,6 +257,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 self.send_error(500, "Unable to save reservation")
                 return
 
+            
             self.send_response(303)
             self.send_header("Location", "./")
             self.send_header("Cache-Control", "no-store")
