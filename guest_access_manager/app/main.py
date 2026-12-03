@@ -211,6 +211,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             if reservation["checkout"] <= reservation["checkin"]:
                 self.send_error(400, "Checkout must be after check-in")
                 return
+
             from datetime import datetime
 
             try:
@@ -224,12 +225,42 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 self.send_error(400, "Invalid reservation dates")
                 return
 
+            if (
+                checkin_dt.tzinfo is not None
+                or checkout_dt.tzinfo is not None
+            ):
+                self.send_error(400, "Use local reservation times")
+                return
+
             if checkout_dt <= checkin_dt:
                 self.send_error(400, "Checkout must be after check-in")
                 return
 
-            import sqlite3
+            reservation["checkin"] = checkin_dt.isoformat(
+                timespec="minutes"
+            )
 
+            reservation["checkout"] = checkout_dt.isoformat(
+                timespec="minutes"
+            )
+
+            from email.utils import parseaddr
+
+            email = reservation["guest_email"]
+            parsed_email = parseaddr(email)[1]
+
+            if (
+                parsed_email != email
+                or email.count("@") != 1
+                or not email.split("@")[0]
+                or "." not in email.split("@")[-1]
+                or any(char.isspace() for char in email)
+            ):
+                self.send_error(400, "Invalid guest email address")
+                return
+
+
+            import sqlite3
 
             try:
                 if self.path == "/update-reservation":
@@ -1243,7 +1274,7 @@ fetch("reservations")
 
         const headers = [
             "Reservation", "Guest Name", "Email",
-            "Room", "Check-in", "Checkout", "Status",
+            "Rooms", "Locks", "Check-in", "Checkout", "Status",
             "Actions"
         ];
 
@@ -1262,12 +1293,14 @@ fetch("reservations")
                 reservation.reservation_number,
                 reservation.guest_name,
                 reservation.guest_email,
-                reservation.room,
+                reservation.rooms && reservation.rooms.length
+                    ? reservation.rooms.join(", ")
+                    : (reservation.room || "Unassigned"),
+                reservation.door_count ?? 0,
                 reservation.checkin,
                 reservation.checkout,
                 reservation.status
             ];
-
             values.forEach(value => {
                 const cell = row.insertCell();
                 cell.textContent = value ?? "";
@@ -1281,6 +1314,10 @@ fetch("reservations")
             editButton.disabled = reservation.status !== "Pending";
 
             editButton.addEventListener("click", () => {
+                 if (!document.querySelector(".room-checkbox")) {
+                    alert("Room configuration is not loaded yet. Please try again.");
+                    return;
+                }
                 const form = document.getElementById("reservation-form");
 
                 document.getElementById("reservation-id").value =
@@ -1291,16 +1328,23 @@ fetch("reservations")
                     "guest_name",
                     "guest_email",
                     "checkin",
-                    "checkout",
-                    "room"
+                    "checkout"
                 ];
-
+                
                 fields.forEach(name => {
                     form.elements.namedItem(name).value =
                         reservation[name] ?? "";
                 });
+                
+                const assignedRooms = reservation.rooms || [];
 
-               form.action = "update-reservation";
+                document.querySelectorAll(".room-checkbox").forEach(checkbox => {
+                    checkbox.checked = assignedRooms.includes(checkbox.value);
+                });
+
+                updateRoomSelection();
+
+                form.action = "update-reservation";
 
                 document.getElementById("reservation-submit").textContent =
                     "Update Reservation";
