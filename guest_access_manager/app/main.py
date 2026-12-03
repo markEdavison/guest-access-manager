@@ -18,6 +18,7 @@ from database import get_reservations
 from database import cancel_reservation
 from database import update_reservation
 from database import get_configuration_summary
+from database import get_rooms
 
 from urllib.parse import parse_qs
 
@@ -655,6 +656,41 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 self.send_error(502, "Unable to read A101 status")
             return
 
+        if self.path == "/rooms":
+            from http.cookies import SimpleCookie
+            from sessions import get_session_user
+
+            cookies = SimpleCookie()
+
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+                session = cookies.get("gam_session")
+                token = session.value if session else None
+            except Exception:
+                token = None
+
+            if get_session_user(token) is None:
+                self.send_error(403, "Staff login required")
+                return
+
+            try:
+                rooms = get_rooms()
+                body = json.dumps({
+                    "rooms": rooms
+                }).encode("utf-8")
+            except Exception:
+                self.send_error(500, "Unable to retrieve rooms")
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+
+
         if self.path == "/configuration-summary":
             from http.cookies import SimpleCookie
             from sessions import get_session_user
@@ -925,6 +961,48 @@ const checkoutDay = String(nextDay.getDate()).padStart(2, "0");
 checkout.value = `${checkoutYear}-${checkoutMonth}-${checkoutDay}T11:30`;
 
 </script>
+
+<h3>Available Room Configuration</h3>
+
+<div id="configured-rooms">Loading rooms...</div>
+
+<script>
+fetch("rooms")
+    .then(response => {
+        if (!response.ok) {
+            throw new Error("HTTP " + response.status);
+        }
+        return response.json();
+    })
+    .then(data => {
+        const container =
+            document.getElementById("configured-rooms");
+
+        container.replaceChildren();
+
+        const suites = {};
+
+        data.rooms.forEach(room => {
+            if (!suites[room.suite_id]) {
+                suites[room.suite_id] = [];
+            }
+
+            suites[room.suite_id].push(room.room_id);
+        });
+
+        Object.entries(suites).forEach(([suite, rooms]) => {
+            const line = document.createElement("p");
+            line.textContent = suite + ": " + rooms.join(", ");
+            container.appendChild(line);
+        });
+    })
+    .catch(error => {
+        document.getElementById("configured-rooms")
+            .textContent = "Unable to load rooms: " + error.message;
+    });
+</script>
+
+<hr>
 
 <h3>Property Configuration</h3>
 
