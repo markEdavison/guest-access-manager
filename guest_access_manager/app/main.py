@@ -1431,26 +1431,32 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
 <p id="reservation-message">Enter reservation details and click Save Reservation.</p>
 </form>
             </section>
+
 <script>
-    const checkin = document.getElementById("checkin");
-    const date = new Date();
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, "0");
-    const day = String(date.getDate()).padStart(2, "0");
-   
-checkin.value = `${year}-${month}-${day}T14:30`;
+    function setDefaultReservationDates() {
+        const checkin = document.getElementById("checkin");
+        const date = new Date();
 
-const checkout = document.querySelector('input[name="checkout"]');
-const nextDay = new Date(date);
-nextDay.setDate(nextDay.getDate() + 1);
+        const year = date.getFullYear();
+        const month = String(date.getMonth() + 1).padStart(2, "0");
+        const day = String(date.getDate()).padStart(2, "0");
 
-const checkoutYear = nextDay.getFullYear();
-const checkoutMonth = String(nextDay.getMonth() + 1).padStart(2, "0");
-const checkoutDay = String(nextDay.getDate()).padStart(2, "0");
+        checkin.value = `${year}-${month}-${day}T14:30`;
 
-checkout.value = `${checkoutYear}-${checkoutMonth}-${checkoutDay}T11:30`;
+        const checkout = document.querySelector('input[name="checkout"]');
+        const nextDay = new Date(date);
+        nextDay.setDate(nextDay.getDate() + 1);
 
+        const checkoutYear = nextDay.getFullYear();
+        const checkoutMonth = String(nextDay.getMonth() + 1).padStart(2, "0");
+        const checkoutDay = String(nextDay.getDate()).padStart(2, "0");
+
+        checkout.value = `${checkoutYear}-${checkoutMonth}-${checkoutDay}T11:30`;
+    }
+
+    setDefaultReservationDates();
 </script>
+
 
 <script>
 fetch("rooms")
@@ -1963,7 +1969,8 @@ fetch("a101-status")
                     const form = document.getElementById("reservation-form");
 
                     form.reset();
-
+                    setDefaultReservationDates();
+                    
                     document.getElementById("reservation-id").value = "";
 
                     form.action = "save-reservation";
