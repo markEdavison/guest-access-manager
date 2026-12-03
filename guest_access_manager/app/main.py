@@ -17,6 +17,7 @@ from database import save_reservation
 from database import get_reservations
 from database import cancel_reservation
 from database import update_reservation
+from database import get_configuration_summary
 
 from urllib.parse import parse_qs
 
