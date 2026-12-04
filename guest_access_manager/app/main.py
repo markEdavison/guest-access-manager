@@ -1300,6 +1300,32 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                     margin-top: 14px;
                 }
 
+                #room-selection {
+                    container-type: inline-size;
+                }
+
+                #suite-room-list {
+                    grid-template-columns: 1fr;
+                }
+
+                @container (min-width: 576px) {
+                    #suite-room-list {
+                        grid-template-columns: repeat(2, minmax(0, 1fr));
+                    }
+                }
+
+                @container (min-width: 1168px) {
+                    #suite-room-list {
+                        grid-template-columns: repeat(4, minmax(0, 1fr));
+                    }
+                }
+
+                @container (min-width: 2352px) {
+                    #suite-room-list {
+                        grid-template-columns: repeat(8, minmax(0, 1fr));
+                    }
+                }
+
             </style>
         </head>
         <body>
