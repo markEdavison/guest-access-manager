@@ -1326,6 +1326,35 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                     }
                 }
 
+                .suite-select {
+                    display: flex;
+                    align-items: center;
+                    gap: 6px;
+                    font-weight: 600;
+                    margin-bottom: 12px;
+                    cursor: pointer;
+                }
+
+                .suite-room-grid {
+                    display: grid;
+                    grid-template-columns: repeat(2, minmax(0, 1fr));
+                    gap: 8px;
+                }
+
+                .suite-room-grid .room-option {
+                    display: flex;
+                    align-items: center;
+                    justify-content: center;
+                    margin: 0;
+                    padding: 10px 6px;
+                    min-width: 0;
+                    min-height: 42px;
+                }
+
+                .suite-room-grid .room-option input {
+                    flex-shrink: 0;
+                }
+
             </style>
         </head>
         <body>
@@ -1538,26 +1567,35 @@ suiteLabel.appendChild(
     document.createTextNode(" Select Entire Suite")
 );
 
-group.appendChild(suiteLabel);
 
-rooms.forEach(room => {
+            suiteLabel.className = "suite-select";
+            group.appendChild(suiteLabel);
+
+            const roomGrid = document.createElement("div");
+            roomGrid.className = "suite-room-grid";
+
+            rooms.forEach(room => {
                 const label = document.createElement("label");
                 label.className = "room-option";
+
                 const checkbox = document.createElement("input");
                 checkbox.type = "checkbox";
                 checkbox.name = "rooms";
                 checkbox.value = room.room_id;
                 checkbox.className = "room-checkbox";
                 checkbox.addEventListener("change", updateRoomSelection);
+
                 label.appendChild(checkbox);
                 label.appendChild(document.createTextNode(
                     " Room " + room.room_number
                 ));
 
-                group.appendChild(label);
+                roomGrid.appendChild(label);
             });
 
+            group.appendChild(roomGrid);
             container.appendChild(group);
+
         });
     })
     .catch(error => {
