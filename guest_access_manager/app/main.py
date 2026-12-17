@@ -53,7 +53,8 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         if self.path in (
             "/save-management-code",
             "/update-management-code",
-            "/revoke-management-code"
+            "/revoke-management-code",
+            "/reveal-management-pin"
         ):
             from http.cookies import SimpleCookie
             from auth import verify_csrf_token
