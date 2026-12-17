@@ -337,7 +337,45 @@ def _rollback_preparation(reservation_id, message):
     )
 
 
-def remove_guest_access(reservation_id, disposition="Pending"):
+def _automatic_removal_preflight(door, name, pin):
+    """Read-only preflight before automatic cleanup.
+
+    Unreachable or unreadable locks may be retried because no command
+    has been sent. Unexpected identity/PIN ownership requires review.
+    """
+    entity = door["entity_id"]
+    expected_id = door["schlage_code_id"]
+    if not entity or door["enabled"] != 1:
+        return "review"
+    try:
+        locks.require_available_lock(entity)
+        codes = locks._read_codes(entity)
+    except locks.LockServiceError:
+        return "retry"
+
+    if any(not locks._is_pin(code["code"]) for code in codes):
+        return "review"
+    try:
+        code = locks._find_code(codes, name)
+    except locks.LockServiceError:
+        return "review"
+    matching_pin = [entry for entry in codes if locks._same_pin(entry["code"], pin)]
+    matching_id = [entry for entry in codes if entry["id"] == expected_id]
+    if code is None and not matching_id and not matching_pin:
+        return "absent"
+    if (
+        door["programming_status"] != "Programmed"
+        or door["pin_verified"] != 1
+        or not expected_id or code is None or code["id"] != expected_id
+        or len(matching_pin) != 1 or not locks._same_pin(code["code"], pin)
+        or matching_pin[0]["id"] != expected_id
+    ):
+        # Never automatically delete a changed or uncertain code.
+        return "review"
+    return "owned"
+
+
+def remove_guest_access(reservation_id, disposition="Pending", *, automatic=False):
     """Clear guest access safely, including after an earlier failure.
 
     'Pending': remove access and allow reservation editing/reprogramming.
@@ -347,6 +385,8 @@ def remove_guest_access(reservation_id, disposition="Pending"):
     """
     if disposition not in ("Pending", "Cancelled", "Completed"):
         raise ValueError("Invalid guest access removal action")
+    if automatic and disposition != "Completed":
+        raise ValueError("Automatic cleanup is limited to checkout")
 
     with _OPERATION_LOCK:
         plan = db.get_access_plan("guest", reservation_id)
@@ -359,6 +399,7 @@ def remove_guest_access(reservation_id, disposition="Pending"):
         pin = db.get_guest_access_pin(reservation_id)
         name = locks.guest_code_name(reservation_id)
         unresolved = []
+        retryable = []
 
         # Continue removing other verified codes even if one door is
         # unavailable. Unknown ownership never authorizes a deletion.
@@ -371,6 +412,23 @@ def remove_guest_access(reservation_id, disposition="Pending"):
             try:
                 if not entity:
                     raise ValueError("Assigned lock not configured")
+
+                if automatic:
+                    preflight = _automatic_removal_preflight(door, name, pin)
+                    if preflight == "retry":
+                        # No command or operation claim was made. A later
+                        # pass may repeat the read-only preflight.
+                        retryable.append(door_id)
+                        unresolved.append(door_id)
+                        continue
+                    if preflight == "review":
+                        unresolved.append(door_id)
+                        continue
+                    if preflight == "absent":
+                        db.reconcile_guest_door_absent(reservation_id, door_id)
+                        continue
+                    # Only the previously verified, unchanged code may
+                    # reach the existing guarded deletion path.
 
                 # A verified code, or Uncertain with a verified saved ID,
                 # may be removed. All other cases are read-only checks.
@@ -406,8 +464,14 @@ def remove_guest_access(reservation_id, disposition="Pending"):
         if unresolved:
             _mark_review(reservation_id)
             return _result(
-                False, "Review", "Some assigned locks need manual review",
-                reservation_id, unresolved_doors=unresolved
+                False, "Review",
+                (
+                    "Required locks could not be read; eligible for a controlled retry"
+                    if automatic and set(retryable) == set(unresolved)
+                    else "Some assigned locks need manual review"
+                ),
+                reservation_id, unresolved_doors=unresolved,
+                retryable_doors=retryable
             )
 
         try:
