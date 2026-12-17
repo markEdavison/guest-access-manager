@@ -139,6 +139,15 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                     if code_id <= 0:
                         raise ValueError("Invalid management code ID")
 
+                if self.path == "/reveal-management-pin":
+                    pin = get_management_code_pin(code_id)
+
+                    send_management_result(200, {
+                        "success": True,
+                        "pin": pin
+                    })
+                    return
+
                 if self.path == "/revoke-management-code":
                     revoke_management_code(code_id)
 
@@ -147,7 +156,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                         "message": "Management code revoked"
                     })
                     return
-
+                    
                 all_day_value = field("all_day", "0")
 
                 if all_day_value not in ("0", "1"):
@@ -3260,6 +3269,23 @@ fetch("a101-status")
                     .addEventListener("click", resetReservationForm);
 
                 function showPage(pageName) {
+        if (pageName !== "management-codes") {
+            const managementPin = document.getElementById(
+                "management-pin"
+            );
+
+            const managementShow = document.getElementById(
+                "management-show-pin"
+            );
+
+            if (managementPin) {
+                managementPin.type = "password";
+            }
+
+            if (managementShow) {
+                managementShow.textContent = "Show";
+            }
+        }                
                     document.querySelectorAll(".page-section")
                         .forEach(section => {
                             section.classList.toggle(
@@ -3815,16 +3841,84 @@ fetch("a101-status")
         });
 
     document.getElementById("management-show-pin")
-        .addEventListener("click", function() {
+        .addEventListener("click", async function() {
+            if (managementBusy) {
+                return;
+            }
+
             const pin = document.getElementById("management-pin");
+            const codeId = document.getElementById(
+                "management-code-id"
+            ).value;
 
-            pin.type = pin.type === "password" ? "text" : "password";
+            if (pin.type === "text") {
+                pin.type = "password";
+                this.textContent = "Show";
+                return;
+            }
 
-            this.textContent = pin.type === "password"
-                ? "Show"
-                : "Hide";
+            if (codeId && !pin.value) {
+                const form = document.getElementById(
+                    "management-form"
+                );
+
+                const parameters = new URLSearchParams();
+
+                parameters.set("code_id", codeId);
+                parameters.set(
+                    "csrf_token",
+                    form.elements["csrf_token"].value
+                );
+
+                this.disabled = true;
+                managementBusy = true;
+
+                try {
+                    const result = await managementRequest(
+                        "reveal-management-pin",
+                        parameters
+                    );
+
+                    if (
+                        document.getElementById(
+                            "management-code-id"
+                        ).value !== codeId
+                        || pin.value
+                        || !document.getElementById(
+                            "page-management-codes"
+                        ).classList.contains("active")
+                    ) {
+                        return;
+                    }
+
+                    if (!/^[0-9]{4}$/.test(result.pin)) {
+                        throw new Error(
+                            "Invalid saved PIN"
+                        );
+                    }
+
+                    pin.value = result.pin;
+                    pin.type = "text";
+                    this.textContent = "Hide";
+
+                } catch (error) {
+                    showManagementMessage(
+                        error.message,
+                        false
+                    );
+
+                } finally {
+                    this.disabled = false;
+                    managementBusy = false;
+                }
+
+                return;
+            }
+
+            pin.type = "text";
+            this.textContent = "Hide";
         });
-
+        
     let managementBusy = false;
 
     function showManagementMessage(message, success) {
@@ -3898,7 +3992,7 @@ fetch("a101-status")
 
         pin.value = "";
         pin.required = false;
-        pin.placeholder = "Leave blank to keep existing PIN";
+        pin.placeholder = "PIN saved - click Show";
 
         const selectedDoors = new Set(
             code.doors.map(door => door.door_id)
