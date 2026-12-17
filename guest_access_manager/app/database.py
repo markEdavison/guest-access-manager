@@ -962,7 +962,7 @@ def set_door_enabled(door_id, enabled):
                         AND r.status NOT IN ('Cancelled', 'Completed')
                         AND rd.programming_status != 'Removed'
                     )
-                    OR r.status = 'Active'
+                    OR r.status IN ('Active', 'Preparing', 'Scheduled', 'Review', 'Removing')
                 )
                 UNION ALL
                 SELECT 1
@@ -1587,6 +1587,14 @@ def migrate_access_tracking(connection):
             WHERE programming_status IN ('Programming', 'Removing')
         """)
 
+    # A guest preparation or removal may have reached some doors before
+    # an interruption. Require an explicit recovery pass, not a new PIN.
+    connection.execute("""
+        UPDATE reservations
+        SET status = 'Review'
+        WHERE status IN ('Preparing', 'Removing')
+    """)
+
 
 def _access_doors(connection, kind, record_id):
     _, table, fk = _access_tables(kind)
@@ -1659,7 +1667,10 @@ def begin_lock_operation(kind, record_id, door_id, operation):
                 raise ValueError("Assigned lock is not configured")
 
             if operation == "program":
-                if record["status"] not in ("Pending", "Active"):
+                allowed_parent_states = (
+                    ("Preparing",) if kind == "guest" else ("Pending", "Active")
+                )
+                if record["status"] not in allowed_parent_states:
                     raise ValueError("Access record cannot be programmed")
 
                 if not doors or any(
@@ -1697,22 +1708,16 @@ def begin_lock_operation(kind, record_id, door_id, operation):
                     raise ValueError("Lock ownership needs verification")
 
                 if not record["pin"]:
-                    if kind != "guest":
-                        raise ValueError("Management PIN is not available")
-                    pin = generate_unique_guest_pin(connection)
-                    connection.execute("""
-                        UPDATE reservations
-                        SET pin = ?, pin_lookup = ?
-                        WHERE id = ?
-                    """, (encrypt_pin(pin), get_pin_lookup(pin), record_id))
-                else:
-                    pin = decrypt_pin(record["pin"])
-                    if get_pin_lookup(pin) != record["pin_lookup"]:
-                        raise RuntimeError("Stored PIN verification failed")
+                    raise ValueError("Access PIN has not been prepared")
+                pin = decrypt_pin(record["pin"])
+                if get_pin_lookup(pin) != record["pin_lookup"]:
+                    raise RuntimeError("Stored PIN verification failed")
 
                 state = "Programming"
                 saved_id = None
             else:
+                if kind == "guest" and record["status"] != "Removing":
+                    raise ValueError("Guest access removal has not been started")
                 if door["programming_status"] not in (
                     "Programmed", "Uncertain"
                 ):
@@ -1842,6 +1847,391 @@ def finish_lock_operation(
                 outcome, code_id, outcome, outcome, outcome, outcome,
                 record_id, door_id, operation_id
             ))
+            return True
+    finally:
+        connection.close()
+
+
+# Guest access lifecycle. No network commands or calendar triggers are
+# performed here. The access service must enforce the reservation window,
+# confirm lock availability, verify readback and handle physical recovery.
+
+
+def _guest_record(connection, reservation_id):
+    if type(reservation_id) is not int or reservation_id < 1:
+        raise ValueError("Invalid reservation ID")
+    row = connection.execute("""
+        SELECT id, status, pin, pin_lookup, checkin, checkout
+        FROM reservations WHERE id = ?
+    """, (reservation_id,)).fetchone()
+    if row is None:
+        raise ValueError("Reservation not found")
+    return row
+
+
+def _guest_required_doors(connection, reservation_id):
+    rooms = connection.execute("""
+        SELECT r.room_id, r.enabled, s.enabled AS suite_enabled
+        FROM reservation_rooms AS rr
+        JOIN rooms AS r ON r.room_id = rr.room_id
+        JOIN suites AS s ON s.suite_id = r.suite_id
+        WHERE rr.reservation_id = ?
+    """, (reservation_id,)).fetchall()
+
+    if not rooms or any(
+        row["enabled"] != 1 or row["suite_enabled"] != 1 for row in rooms
+    ):
+        raise ValueError("Reservation room assignments need review")
+
+    required = set(get_required_doors(
+        connection, [row["room_id"] for row in rooms]
+    ))
+    doors = _access_doors(connection, "guest", reservation_id)
+
+    if required != {door["door_id"] for door in doors}:
+        raise ValueError("Reservation door assignments need review")
+    if not doors or any(
+        not door["entity_id"] or door["enabled"] != 1 for door in doors
+    ):
+        raise ValueError("All assigned locks must be configured and enabled")
+    return doors
+
+
+def _guest_event(connection, reservation_id, event_type):
+    # Keep event messages generic; never store a plaintext PIN.
+    connection.execute("""
+        INSERT INTO access_events (reservation_id, event_type)
+        VALUES (?, ?)
+    """, (reservation_id, event_type))
+
+
+def prepare_guest_access(reservation_id):
+    """Allocate one encrypted PIN for a saved reservation before any write.
+
+    This function deliberately does not choose a lead time. The calling
+    access service uses the saved check-in/checkout as the native window.
+    """
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = _guest_record(connection, reservation_id)
+            if row["status"] != "Pending" or row["pin"] is not None:
+                raise ValueError("Reservation is not ready for preparation")
+
+            doors = _guest_required_doors(connection, reservation_id)
+            if any(
+                door["programming_status"] != "Pending"
+                or door["schlage_code_id"] is not None
+                for door in doors
+            ):
+                raise ValueError("Resolve previous lock operations first")
+
+            door_ids = [door["door_id"] for door in doors]
+            marks = ",".join("?" for _ in door_ids)
+            # Shared suite entrances may have many valid scheduled guest
+            # codes; only unresolved operations block new preparation.
+            unresolved = connection.execute(f"""
+                SELECT 1 FROM reservation_doors
+                WHERE door_id IN ({marks})
+                AND reservation_id != ?
+                AND (
+                    programming_status NOT IN ('Pending', 'Programmed', 'Removed')
+                    OR (
+                        programming_status = 'Pending'
+                        AND schlage_code_id IS NOT NULL
+                    )
+                    OR (
+                        programming_status = 'Programmed'
+                        AND (schlage_code_id IS NULL OR pin_verified != 1)
+                    )
+                )
+                UNION ALL
+                SELECT 1 FROM management_code_doors
+                WHERE door_id IN ({marks})
+                AND (
+                    programming_status NOT IN ('Pending', 'Programmed', 'Removed')
+                    OR (
+                        programming_status = 'Pending'
+                        AND schlage_code_id IS NOT NULL
+                    )
+                    OR (
+                        programming_status = 'Programmed'
+                        AND (schlage_code_id IS NULL OR pin_verified != 1)
+                    )
+                )
+                LIMIT 1
+            """, (*door_ids, reservation_id, *door_ids)).fetchone()
+
+            if unresolved:
+                raise ValueError("An assigned lock has unresolved access")
+
+            pin = generate_unique_guest_pin(connection)
+            connection.execute("""
+                UPDATE reservations
+                SET pin = ?, pin_lookup = ?, status = 'Preparing'
+                WHERE id = ?
+            """, (encrypt_pin(pin), get_pin_lookup(pin), reservation_id))
+
+            _guest_event(connection, reservation_id, "guest_access_preparing")
+            return {"reservation_id": reservation_id, "door_count": len(doors)}
+    finally:
+        connection.close()
+
+
+def get_guest_access_pin(reservation_id, *, for_display=False):
+    """Return the decrypted PIN internally, or for an approved reveal.
+
+    Display requires all assigned locks to have passed verification.
+    The caller must additionally enforce authentication and expiry rules.
+    """
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN")
+            row = _guest_record(connection, reservation_id)
+            if row["status"] not in (
+                "Preparing", "Scheduled", "Review", "Removing"
+            ) or not row["pin"]:
+                raise ValueError("Guest PIN is not available")
+            if for_display:
+                if row["status"] != "Scheduled":
+                    raise ValueError("Guest PIN is not ready to issue")
+                doors = _guest_required_doors(connection, reservation_id)
+                if not all(
+                    door["programming_status"] == "Programmed"
+                    and door["pin_verified"] == 1
+                    and bool(door["schlage_code_id"])
+                    for door in doors
+                ):
+                    raise ValueError("All guest locks must be verified")
+            pin = decrypt_pin(row["pin"])
+            if get_pin_lookup(pin) != row["pin_lookup"]:
+                raise RuntimeError("Stored PIN verification failed")
+            return pin
+    finally:
+        connection.close()
+
+
+def finish_guest_access_programming(reservation_id):
+    """Mark a reservation Scheduled only when every door is verified."""
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = _guest_record(connection, reservation_id)
+            if row["status"] != "Preparing" or not row["pin"]:
+                raise ValueError("Reservation is not being prepared")
+            doors = _guest_required_doors(connection, reservation_id)
+            if not all(
+                door["programming_status"] == "Programmed"
+                and door["pin_verified"] == 1
+                and bool(door["schlage_code_id"])
+                for door in doors
+            ):
+                raise ValueError("Not all assigned locks have verified access")
+            pin = decrypt_pin(row["pin"])
+            if get_pin_lookup(pin) != row["pin_lookup"]:
+                raise RuntimeError("Stored PIN verification failed")
+            connection.execute("""
+                UPDATE reservations SET status = 'Scheduled' WHERE id = ?
+            """, (reservation_id,))
+            _guest_event(connection, reservation_id, "guest_access_scheduled")
+            return True
+    finally:
+        connection.close()
+
+
+def abort_guest_unwritten_operation(reservation_id, door_id, operation_id):
+    """Release a claim ONLY after a proven pre-command rejection.
+
+    The caller must know no physical programming command was sent.
+    Do not use this for existing managed code names or uncertain results.
+    """
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = _guest_record(connection, reservation_id)
+            if row["status"] != "Preparing":
+                raise ValueError("Guest preparation is not current")
+            cursor = connection.execute("""
+                UPDATE reservation_doors
+                SET programming_status = 'Pending',
+                    operation_id = NULL,
+                    pin_verified = 0,
+                    last_error = 'Preflight rejected; no command sent'
+                WHERE reservation_id = ? AND door_id = ?
+                AND operation_id = ?
+                AND programming_status = 'Programming'
+                AND schlage_code_id IS NULL
+            """, (reservation_id, door_id, operation_id))
+            if cursor.rowcount != 1:
+                raise ValueError("Programming claim is no longer current")
+            return True
+    finally:
+        connection.close()
+
+
+def release_unwritten_guest_preparation(reservation_id):
+    """Return to Pending only if no claimed door was written or unresolved."""
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = _guest_record(connection, reservation_id)
+            if row["status"] != "Preparing":
+                raise ValueError("Guest preparation is not current")
+            doors = connection.execute("""
+                SELECT programming_status, schlage_code_id, operation_id
+                FROM reservation_doors WHERE reservation_id = ?
+            """, (reservation_id,)).fetchall()
+            if not doors or any(
+                door["programming_status"] != "Pending"
+                or door["schlage_code_id"] is not None
+                or door["operation_id"] is not None
+                for door in doors
+            ):
+                raise ValueError("Access must be verified and removed first")
+            connection.execute("""
+                UPDATE reservations
+                SET status = 'Pending', pin = NULL, pin_lookup = NULL
+                WHERE id = ?
+            """, (reservation_id,))
+            _guest_event(connection, reservation_id, "guest_access_preflight_rejected")
+            return True
+    finally:
+        connection.close()
+
+
+def mark_guest_access_review(reservation_id):
+    """Block PIN issuance after a partial, uncertain or interrupted operation."""
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = _guest_record(connection, reservation_id)
+            if row["status"] not in ("Preparing", "Scheduled", "Review", "Removing"):
+                raise ValueError("Reservation is not in an access operation")
+            connection.execute("""
+                UPDATE reservations SET status = 'Review' WHERE id = ?
+            """, (reservation_id,))
+            _guest_event(connection, reservation_id, "guest_access_review_required")
+            return True
+    finally:
+        connection.close()
+
+
+def begin_guest_access_removal(reservation_id):
+    """Freeze guest PIN issuance before a removal or rollback pass."""
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = _guest_record(connection, reservation_id)
+            if row["status"] not in ("Preparing", "Scheduled", "Review", "Removing"):
+                raise ValueError("No prepared guest access to remove")
+            if not row["pin"]:
+                raise ValueError("Stored guest PIN is missing; manual review required")
+            inflight = connection.execute("""
+                SELECT 1 FROM reservation_doors
+                WHERE reservation_id = ? AND operation_id IS NOT NULL
+                LIMIT 1
+            """, (reservation_id,)).fetchone()
+            if inflight:
+                raise ValueError("A lock operation is still in progress")
+
+            connection.execute("""
+                UPDATE reservations SET status = 'Removing' WHERE id = ?
+            """, (reservation_id,))
+            _guest_event(connection, reservation_id, "guest_access_removing")
+            return True
+    finally:
+        connection.close()
+
+
+def reconcile_guest_door_absent(reservation_id, door_id):
+    """Record absence ONLY after the service verifies name, ID and PIN.
+
+    This operation never adopts an unknown code or sends a lock command.
+    """
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = _guest_record(connection, reservation_id)
+            if row["status"] != "Removing":
+                raise ValueError("Guest removal is not current")
+            cursor = connection.execute("""
+                UPDATE reservation_doors
+                SET programming_status = 'Removed',
+                    pin_verified = 0,
+                    removed_at = CURRENT_TIMESTAMP,
+                    last_error = NULL
+                WHERE reservation_id = ? AND door_id = ?
+                    AND operation_id IS NULL
+                    AND programming_status IN (
+                        'Pending', 'Programmed', 'Removed', 'Uncertain'
+                    )
+            """, (reservation_id, door_id))
+            if cursor.rowcount != 1:
+                raise ValueError("Door cannot be reconciled")
+            return True
+    finally:
+        connection.close()
+
+
+def finish_guest_access_removal(reservation_id, disposition):
+    """Finalize only after every assigned lock is verified free of the PIN.
+
+    'Pending' allows editing and a future programming attempt.
+    'Cancelled' and 'Completed' close the reservation.
+    """
+    if disposition not in ("Pending", "Cancelled", "Completed"):
+        raise ValueError("Invalid removal disposition")
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = _guest_record(connection, reservation_id)
+            if row["status"] != "Removing":
+                raise ValueError("Guest removal is not current")
+            doors = connection.execute("""
+                SELECT programming_status, operation_id
+                FROM reservation_doors WHERE reservation_id = ?
+            """, (reservation_id,)).fetchall()
+            if not doors or any(
+                door["programming_status"] != "Removed"
+                or door["operation_id"] is not None
+                for door in doors
+            ):
+                raise ValueError("Every assigned lock must be verified clear")
+
+            connection.execute("""
+                UPDATE reservations
+                SET status = ?, pin = NULL, pin_lookup = NULL
+                WHERE id = ?
+            """, (disposition, reservation_id))
+
+            if disposition == "Pending":
+                # Permit editing or a newly confirmed program operation.
+                # The last attempt timestamps and access events remain.
+                connection.execute("""
+                    UPDATE reservation_doors
+                    SET programming_status = 'Pending',
+                        schlage_code_id = NULL,
+                        pin_verified = 0,
+                        operation_id = NULL,
+                        last_error = NULL
+                    WHERE reservation_id = ?
+                """, (reservation_id,))
+
+            _guest_event(
+                connection, reservation_id,
+                {"Pending": "guest_access_cleared",
+                 "Cancelled": "guest_access_cancelled",
+                 "Completed": "guest_access_completed"}[disposition]
+            )
             return True
     finally:
         connection.close()
