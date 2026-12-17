@@ -30,6 +30,7 @@ from guest_service import get_guest_access_status
 from management_schedule import get_management_schedule
 from management_service import initialize_management_runtime, get_management_runtime
 from management_jobs import management_renewal
+from management_actions import management_actions, ManagementActionError
 from guest_jobs import (
     guest_jobs, plan_revision, GuestJobError, ACTIONS,
     initialize_checkout_tracking, checkout_status
@@ -223,6 +224,65 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 "error": "Unable to complete request; refresh status before retrying"
             })
 
+    def _management_schedule_post(self, content_length):
+        from http.cookies import SimpleCookie
+        from sessions import get_session_user
+        from auth import verify_csrf_token
+
+        cookies = SimpleCookie()
+        try:
+            cookies.load(self.headers.get("Cookie", ""))
+            session = cookies.get("gam_session")
+            token = session.value if session else None
+        except Exception:
+            cookies = SimpleCookie()
+            token = None
+
+        user = get_session_user(token)
+        if not user or user.get("role") != "admin":
+            self._guest_json(403, {"success": False, "error": "Administrator access required"})
+            return
+        content_type = self.headers.get("Content-Type", "")
+        if content_type.split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            self._guest_json(415, {"success": False, "error": "Invalid request content type"})
+            return
+        try:
+            form = parse_qs(
+                self.rfile.read(content_length).decode("utf-8"),
+                keep_blank_values=True, max_num_fields=5
+            )
+            csrf = cookies.get("gam_csrf")
+            supplied = form.get("csrf_token", [])
+            if not csrf or len(supplied) != 1 or not verify_csrf_token(supplied[0], csrf.value):
+                raise ManagementActionError("Invalid security token", 403)
+            if (
+                set(form) != {"code_id", "action", "revision", "confirm", "csrf_token"}
+                or any(len(values) != 1 for values in form.values())
+            ):
+                raise ManagementActionError("Invalid recurring management request", 400)
+            fields = {key: values[0] for key, values in form.items()}
+            raw_id, revision = fields["code_id"], fields["revision"]
+            if (
+                not raw_id.isascii() or not raw_id.isdigit()
+                or len(raw_id) > 18 or int(raw_id) < 1
+                or fields["confirm"] != "1"
+                or len(revision) != 64
+                or any(c not in "0123456789abcdef" for c in revision)
+            ):
+                raise ManagementActionError("Confirm the current saved policy first", 400)
+            result = management_actions.start(int(raw_id), fields["action"], revision)
+            self._guest_json(202, {"success": True, **result})
+        except ManagementActionError as error:
+            self._guest_json(error.status, {"success": False, "error": str(error)})
+        except (UnicodeDecodeError, ValueError):
+            self._guest_json(400, {"success": False, "error": "Invalid or outdated management request"})
+        except Exception as error:
+            print("Management schedule request failed:", type(error).__name__, flush=True)
+            self._guest_json(500, {
+                "success": False,
+                "error": "Unable to complete request; refresh status before retrying"
+            })
+
     def do_POST(self):
         from sessions import get_session_user
         # Reject oversized or invalid login requests.
@@ -239,6 +299,9 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             return
         if self.path in ("/guest-access-action", "/guest-access-claim-pin"):
             self._guest_post(content_length)
+            return
+        if self.path == "/management-schedule-action":
+            self._management_schedule_post(content_length)
             return
 
         if self.path in (
@@ -395,7 +458,13 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                     return
 
                 if self.path == "/revoke-management-code":
-                    revoke_management_code(code_id)
+                    if not _OPERATION_LOCK.acquire(blocking=False):
+                        send_management_result(409, {"success": False, "error": "Another lock operation is running"})
+                        return
+                    try:
+                        revoke_management_code(code_id)
+                    finally:
+                        _OPERATION_LOCK.release()
 
                     send_management_result(200, {
                         "success": True,
@@ -420,16 +489,23 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                     form.get("doors", [])
                 )
 
-                if self.path == "/save-management-code":
-                    code_id = save_management_code(*arguments)
-                    message = "Management code saved"
+                if not _OPERATION_LOCK.acquire(blocking=False):
+                    send_management_result(409, {"success": False, "error": "Another lock operation is running"})
+                    return
+                try:
+                    if self.path == "/save-management-code":
+                        code_id = save_management_code(*arguments)
+                        message = "Management code saved"
 
-                else:
-                    update_management_code(
-                        code_id,
-                        *arguments
-                    )
-                    message = "Management code updated"
+                    else:
+                        update_management_code(
+                            code_id,
+                            *arguments
+                        )
+                        message = "Management code updated"
+
+                finally:
+                    _OPERATION_LOCK.release()
 
                 send_management_result(200, {
                     "success": True,
@@ -575,7 +651,13 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                         )
                         return
 
-                set_door_enabled(door_id, enabled)
+                if not _OPERATION_LOCK.acquire(blocking=False):
+                    self.send_error(409, "Another lock operation is running")
+                    return
+                try:
+                    set_door_enabled(door_id, enabled)
+                finally:
+                    _OPERATION_LOCK.release()
 
                 data = json.dumps({
                     "success": True,
@@ -1404,6 +1486,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 plan = get_management_schedule(code_id)
                 plan["runtime"] = get_management_runtime(code_id)
                 plan["scheduler"] = management_renewal.snapshot()
+                plan["actions"] = management_actions.snapshot(code_id)
                 self._guest_json(200, plan)
             except ValueError:
                 self._guest_json(409, {"error": "Management code or schedule needs review"})
@@ -4483,6 +4566,7 @@ window.addEventListener("pagehide", stopGuestAccessView);
                             Select a saved management code to preview its schedule.
                         </p>
 
+                        <p id="management-schedule-last-action" role="status" aria-live="polite"></p>
                         <div id="management-schedule-details" hidden>
                             <dl class="guest-access-details">
                                 <div>
@@ -4523,9 +4607,17 @@ window.addEventListener("pagehide", stopGuestAccessView);
                             <p id="management-schedule-last-scan" class="management-notice"></p>
                             <p id="management-schedule-programmed-window" hidden></p>
                             <p id="management-schedule-warning" class="management-error" hidden></p>
-                            <button type="button" id="management-schedule-activate" disabled>
-                                Activate Recurring Access
-                            </button>
+                            <div class="management-actions">
+                                <button type="button" id="management-schedule-activate" disabled>
+                                    Activate Recurring Access
+                                </button>
+                                <button type="button" id="management-schedule-pause"
+                                    class="secondary-button" disabled>Pause &amp; Remove PIN</button>
+                                <button type="button" id="management-schedule-revoke"
+                                    class="management-revoke" disabled>Revoke Access</button>
+                            </div>
+                            <p id="management-schedule-action-help" class="management-notice"></p>
+                            <p id="management-schedule-job" role="status" aria-live="polite"></p>
                             <p class="management-notice">
                                 Each authorized interval will use a native temporary lock code.
                                 Consecutive full days are combined into windows of up to seven
@@ -5655,6 +5747,10 @@ window.addEventListener("pagehide", stopGuestAccessView);
     }
 
     let managementScheduleRequest = 0;
+    let managementSchedulePlan = null;
+    let managementScheduleLoading = false;
+    let managementScheduleSubmitting = false;
+    let managementScheduleWatch = null;
 
     function managementScheduleElement(suffix) {
         return document.getElementById("management-schedule-" + suffix);
@@ -5666,6 +5762,8 @@ window.addEventListener("pagehide", stopGuestAccessView);
 
     function stopManagementSchedulePreview() {
         ++managementScheduleRequest;
+        managementSchedulePlan = null;
+        managementScheduleLoading = false;
         managementScheduleElement("details").hidden = true;
         managementScheduleElement("refresh").disabled = false;
     }
@@ -5693,7 +5791,8 @@ window.addEventListener("pagehide", stopGuestAccessView);
         stopManagementSchedulePreview();
         select.replaceChildren();
         const usable = codes.filter(code =>
-            code.status !== "Revoked" &&
+            (code.status !== "Revoked" ||
+                String(code.id) === managementScheduleWatch?.code_id) &&
             !code.code_name.trim().toUpperCase().startsWith("TEST ")
         );
         const placeholder = document.createElement("option");
@@ -5708,10 +5807,11 @@ window.addEventListener("pagehide", stopGuestAccessView);
             option.textContent = code.code_name;
             select.appendChild(option);
         }
-        select.disabled = !usable.length;
+        select.disabled = !usable.length || Boolean(managementScheduleWatch);
         if (usable.length) {
-            select.value = usable.some(code => String(code.id) === previous)
-                ? previous : String(usable[0].id);
+            const desired = managementScheduleWatch?.code_id || previous;
+            select.value = usable.some(code => String(code.id) === desired)
+                ? desired : String(usable[0].id);
         }
         if (managementSchedulePageActive()) loadManagementSchedule();
     }
@@ -5737,6 +5837,13 @@ window.addEventListener("pagehide", stopGuestAccessView);
         ready.className = plan.configuration_ready ? "management-success" : "management-pending";
 
         const runtime = plan.runtime;
+        if (runtime.phase === "Scheduled") {
+            ready.textContent = "Native access window verified on assigned locks";
+            ready.className = "management-success";
+        } else if (runtime.phase === "Review") {
+            ready.textContent = "Manual verification required before access can resume";
+            ready.className = "management-error";
+        }
         const runtimeLine = managementScheduleElement("runtime");
         runtimeLine.textContent = "Recurring status: " + runtime.phase + " — " + runtime.message;
         runtimeLine.className = runtime.phase === "Review" ? "management-error" : "";
@@ -5806,23 +5913,60 @@ window.addEventListener("pagehide", stopGuestAccessView);
             cell.colSpan = 3;
             cell.textContent = "No assigned doors.";
         }
+        const actionState = plan.actions;
+        managementSchedulePlan = plan;
+        for (const action of ["activate", "pause", "revoke"]) {
+            managementScheduleElement(action).disabled =
+                managementScheduleSubmitting || actionState.busy || !actionState["can_" + action];
+        }
+        managementScheduleElement("action-help").textContent = actionState.message;
+        const job = actionState.job;
+        const jobLine = managementScheduleElement("job");
+        jobLine.textContent = job ? job.state + " — " + job.message :
+            actionState.busy ? "Another recurring management operation is running." : "";
+        jobLine.className = job && job.state === "Failed" ? "management-error" :
+            job && job.state === "Succeeded" ? "management-success" : "management-pending";
         managementScheduleElement("details").hidden = false;
+
+        if (managementScheduleWatch &&
+            String(plan.code_id) === managementScheduleWatch.code_id) {
+            const matches = job && job.job_id === managementScheduleWatch.job_id;
+            const completed = managementScheduleElement("last-action");
+            if (matches && job.state !== "Running") {
+                completed.textContent = plan.name + ": " + job.message;
+                completed.className = job.state === "Succeeded" ? "management-success" : "management-error";
+                managementScheduleWatch = null;
+                managementScheduleElement("select").disabled = false;
+                setTimeout(loadManagementCodes, 0);
+            } else if (!matches && !actionState.busy) {
+                completed.textContent = "Previous operation result unavailable; review saved lock status.";
+                completed.className = "management-error";
+                managementScheduleWatch = null;
+                managementScheduleElement("select").disabled = false;
+            }
+        }
     }
 
-    async function loadManagementSchedule() {
+    async function loadManagementSchedule(refreshInPlace = false) {
         const request = ++managementScheduleRequest;
         const select = managementScheduleElement("select");
         const message = managementScheduleElement("message");
-        managementScheduleElement("details").hidden = true;
+        if (refreshInPlace !== true) {
+            managementScheduleElement("details").hidden = true;
+            managementSchedulePlan = null;
+        }
         if (!managementSchedulePageActive()) return;
-        if (!select.value) {
+        if (!select.value && !managementScheduleWatch) {
             message.textContent = "Select a saved management code to preview its schedule.";
             managementScheduleElement("refresh").disabled = false;
             return;
         }
-        const code_id = select.value;
+        const code_id = managementScheduleWatch?.code_id || select.value;
         managementScheduleElement("refresh").disabled = true;
-        message.textContent = "Calculating authorized access windows...";
+        managementScheduleLoading = true;
+        if (refreshInPlace !== true) {
+            message.textContent = "Calculating authorized access windows...";
+        }
         try {
             const response = await fetch(
                 "management-schedule?code_id=" + encodeURIComponent(code_id),
@@ -5832,20 +5976,83 @@ window.addEventListener("pagehide", stopGuestAccessView);
             if (!response.ok) throw new Error(data.error || "Unable to retrieve management schedule.");
             if (request !== managementScheduleRequest || !managementSchedulePageActive()) return;
             renderManagementSchedule(data);
-            message.textContent = data.name + " — saved policy preview, not live lock access.";
+            message.textContent = data.name + (
+                data.runtime.phase === "Scheduled" ? " — verified native access window." :
+                " — saved recurring access policy."
+            );
         } catch (error) {
             if (request === managementScheduleRequest && managementSchedulePageActive()) {
                 message.textContent = error.message || "Unable to load management schedule.";
+                managementSchedulePlan = null;
+                for (const action of ["activate", "pause", "revoke"]) {
+                    managementScheduleElement(action).disabled = true;
+                }
             }
         } finally {
             if (request === managementScheduleRequest) {
+                managementScheduleLoading = false;
                 managementScheduleElement("refresh").disabled = false;
             }
         }
     }
 
-    managementScheduleElement("select").addEventListener("change", loadManagementSchedule);
-    managementScheduleElement("refresh").addEventListener("click", loadManagementSchedule);
+    async function requestManagementScheduleAction(action) {
+        const plan = managementSchedulePlan;
+        if (!plan || managementBusy || managementScheduleSubmitting ||
+            !plan.actions["can_" + action] || plan.actions.busy) return;
+        const descriptions = {
+            activate: "Program the first authorized access window on every assigned lock?",
+            pause: "Remove this code from every assigned lock and keep the saved PIN for later activation?",
+            revoke: "Remove access on every assigned lock, then permanently revoke this saved PIN?"
+        };
+        if (!confirm(plan.name + ": " + descriptions[action])) return;
+
+        managementScheduleSubmitting = true;
+        managementBusy = true;
+        const feedback = managementScheduleElement("last-action");
+        feedback.textContent = "Submitting " + action + " request...";
+        feedback.className = "management-pending";
+        for (const item of ["activate", "pause", "revoke"]) {
+            managementScheduleElement(item).disabled = true;
+        }
+        try {
+            const result = await managementRequest(
+                "management-schedule-action",
+                new URLSearchParams({
+                    code_id: String(plan.code_id), action,
+                    revision: plan.actions.revision, confirm: "1",
+                    csrf_token: "{{CSRF_TOKEN}}"
+                })
+            );
+            managementScheduleWatch = {job_id: result.job_id, code_id: String(plan.code_id)};
+            managementScheduleElement("select").disabled = true;
+            feedback.textContent = "Operation accepted — waiting for verified lock results.";
+        } catch (error) {
+            feedback.textContent = error.message;
+            feedback.className = "management-error";
+        } finally {
+            managementScheduleSubmitting = false;
+            managementBusy = false;
+            if (managementSchedulePageActive()) {
+                managementScheduleElement("select").value = String(plan.code_id);
+                await loadManagementSchedule(true);
+            }
+        }
+    }
+
+    managementScheduleElement("select").addEventListener("change", () => loadManagementSchedule());
+    managementScheduleElement("refresh").addEventListener("click", () => loadManagementSchedule());
+    for (const action of ["activate", "pause", "revoke"]) {
+        managementScheduleElement(action).addEventListener("click",
+            () => requestManagementScheduleAction(action));
+    }
+    setInterval(() => {
+        if (managementSchedulePageActive() && !managementScheduleLoading &&
+            !managementScheduleSubmitting && (managementScheduleWatch ||
+            managementSchedulePlan?.actions.busy)) {
+            loadManagementSchedule(true);
+        }
+    }, 3000);
 
     // The pilot shares the existing busy flag, preventing concurrent
     // management writes from the same browser.
@@ -6221,6 +6428,18 @@ window.addEventListener("pagehide", stopGuestAccessView);
                         controls.appendChild(revokeButton);
 
                         actions.appendChild(controls);
+                    } else if (!test && !code.code_name.trim().toUpperCase().startsWith("TEST ") &&
+                        ["Active", "Review"].includes(code.status)) {
+                        const manage = document.createElement("button");
+                        manage.type = "button";
+                        manage.textContent = "Manage Access";
+                        manage.addEventListener("click", () => {
+                            managementScheduleElement("select").value = String(code.id);
+                            loadManagementSchedule();
+                            document.getElementById("management-schedule-card")
+                                .scrollIntoView({behavior: "smooth", block: "start"});
+                        });
+                        actions.appendChild(manage);
                     } else {
                         actions.textContent = test
                             ? "Use test controls above" : "—";
