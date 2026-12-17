@@ -29,6 +29,7 @@ from database import get_management_code_pin
 from guest_service import get_guest_access_status
 from management_schedule import get_management_schedule
 from management_service import initialize_management_runtime, get_management_runtime
+from management_jobs import management_renewal
 from guest_jobs import (
     guest_jobs, plan_revision, GuestJobError, ACTIONS,
     initialize_checkout_tracking, checkout_status
@@ -1402,6 +1403,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             try:
                 plan = get_management_schedule(code_id)
                 plan["runtime"] = get_management_runtime(code_id)
+                plan["scheduler"] = management_renewal.snapshot()
                 self._guest_json(200, plan)
             except ValueError:
                 self._guest_json(409, {"error": "Management code or schedule needs review"})
@@ -4517,6 +4519,8 @@ window.addEventListener("pagehide", stopGuestAccessView);
 
                             <p id="management-schedule-readiness" role="status"></p>
                             <p id="management-schedule-runtime"></p>
+                            <p id="management-schedule-scheduler" role="status"></p>
+                            <p id="management-schedule-last-scan" class="management-notice"></p>
                             <p id="management-schedule-programmed-window" hidden></p>
                             <p id="management-schedule-warning" class="management-error" hidden></p>
                             <button type="button" id="management-schedule-activate" disabled>
@@ -5736,6 +5740,25 @@ window.addEventListener("pagehide", stopGuestAccessView);
         const runtimeLine = managementScheduleElement("runtime");
         runtimeLine.textContent = "Recurring status: " + runtime.phase + " — " + runtime.message;
         runtimeLine.className = runtime.phase === "Review" ? "management-error" : "";
+        const scheduler = plan.scheduler;
+        const schedulerLine = managementScheduleElement("scheduler");
+        const schedulerMode = scheduler.suspended ? "Suspended — review required" :
+            !scheduler.running ? "Not running" :
+            scheduler.live_renewal_enabled ? "Running — automatic renewal enabled" :
+            "Running — preview mode (no lock changes)";
+        schedulerLine.textContent = "Renewal Scheduler: " + schedulerMode;
+        schedulerLine.className = scheduler.suspended || !scheduler.running ||
+            scheduler.scan_ok === false ? "management-error" : "management-success";
+        const lastScan = managementScheduleElement("last-scan");
+        const due = scheduler.due_count === null ? "unknown" : String(scheduler.due_count);
+        lastScan.textContent = (scheduler.last_scan_at
+            ? "Last check: " + formatGuestAccessTime(scheduler.last_scan_at) +
+                " · Windows due: " + due + " · " + scheduler.message
+            : scheduler.message);
+        if (scheduler.invalid_count > 0) {
+            lastScan.textContent += " · Invalid tracked windows: " + scheduler.invalid_count;
+        }
+
         const programmedWindow = managementScheduleElement("programmed-window");
         programmedWindow.hidden = !(runtime.window_start && runtime.window_end);
         programmedWindow.textContent = programmedWindow.hidden ? "" :
@@ -6292,5 +6315,12 @@ if __name__ == "__main__":
         print("Automatic checkout cleanup enabled.", flush=True)
     else:
         print("Automatic checkout cleanup disabled.", flush=True)
+    management_renewal.start()
+    print("Management renewal scheduler started; live renewal enabled:",
+          management_renewal.snapshot()["live_renewal_enabled"], flush=True)
     print(f"Guest Access Manager listening on port {PORT}", flush=True)
-    server.serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        management_renewal.stop()
+        server.server_close()
