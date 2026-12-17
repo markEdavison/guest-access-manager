@@ -26,6 +26,7 @@ from database import save_management_code
 from database import update_management_code
 from database import revoke_management_code
 from database import get_management_code_pin
+from guest_service import get_guest_access_status
 from access_service import (
     get_management_pilot_status,
     program_management_pilot,
@@ -1384,6 +1385,92 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             return
 
 
+        # Read-only guest access preview. No PIN allocation, disclosure
+        # or lock commands are supported by this route.
+        if self.path.partition("?")[0] == "/guest-access-plan":
+            from http.cookies import SimpleCookie
+            from sessions import get_session_user
+
+            cookies = SimpleCookie()
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+                session = cookies.get("gam_session")
+                token = session.value if session else None
+            except Exception:
+                token = None
+
+            user = get_session_user(token)
+            if not user or user.get("role") != "admin":
+                self.send_error(403, "Administrator access required")
+                return
+
+            try:
+                query = parse_qs(
+                    self.path.partition("?")[2],
+                    keep_blank_values=True,
+                    max_num_fields=2
+                )
+                values = query.get("reservation_id", [])
+                if (
+                    set(query) != {"reservation_id"}
+                    or len(values) != 1
+                    or not values[0].isascii()
+                    or not values[0].isdigit()
+                    or len(values[0]) > 18
+                    or int(values[0]) < 1
+                ):
+                    raise ValueError("Invalid reservation ID")
+                reservation_id = int(values[0])
+            except ValueError:
+                self.send_error(400, "Invalid reservation ID")
+                return
+
+            try:
+                plan = get_guest_access_status(reservation_id)
+                # Allowlist dashboard fields. Do not send PINs,
+                # vendor code identifiers or internal error details.
+                output = {
+                    key: plan[key] for key in (
+                        "reservation_id", "reservation_number", "status",
+                        "start", "end", "door_count", "unavailable_doors",
+                        "all_doors_configured_and_enabled",
+                        "verified_door_count", "expired"
+                    )
+                }
+                # This release has no live guest access HTTP actions.
+                output["preview_only"] = True
+                output["doors"] = [
+                    {
+                        "door_id": door["door_id"],
+                        "entity_id": door["entity_id"],
+                        "enabled": door["enabled"] == 1,
+                        "programming_status": door["programming_status"],
+                        "verified": bool(
+                            door["programming_status"] == "Programmed"
+                            and door["pin_verified"] == 1
+                            and door["schlage_code_id"]
+                        )
+                    }
+                    for door in plan["doors"]
+                ]
+                data = json.dumps(output).encode("utf-8")
+            except ValueError:
+                self.send_error(409, "Reservation or access schedule needs review")
+                return
+            except Exception as error:
+                print("Guest access preview failed:",
+                      type(error).__name__, flush=True)
+                self.send_error(500, "Unable to load guest access plan")
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         if self.path == "/reservations":
             from http.cookies import SimpleCookie
             from sessions import get_session_user
@@ -2395,6 +2482,161 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     display: none;
 }
 
+
+/* Guest access work area */
+#page-guest-access [hidden] {
+    display: none !important;
+}
+
+.guest-access-card {
+    background: white;
+    border: 1px solid #dce3eb;
+    border-radius: 10px;
+    padding: 20px;
+    margin: 16px 0;
+}
+
+.guest-access-card h3 {
+    margin: 0 0 16px;
+}
+
+.guest-access-selector {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: end;
+    gap: 12px;
+}
+
+.guest-access-selector label {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 6px;
+}
+
+#guest-access-reservation {
+    width: 100%;
+}
+
+.guest-access-selector button {
+    margin: 0;
+}
+
+.guest-access-notice {
+    background: #fff7e7;
+    border: 1px solid #efd9ad;
+    border-radius: 8px;
+    color: #80510b;
+    padding: 12px 16px;
+    margin: 16px 0;
+    line-height: 1.5;
+}
+
+.guest-access-details {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+    margin: 0;
+}
+
+.guest-access-details dt {
+    color: #64748b;
+    font-size: 13px;
+    margin-bottom: 5px;
+}
+
+.guest-access-details dd {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.guest-access-wide {
+    grid-column: 1 / -1;
+}
+
+.guest-access-summary {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin: 18px 0;
+}
+
+.guest-access-metric {
+    border: 1px solid #dce3eb;
+    border-radius: 8px;
+    background: #f8fafc;
+    padding: 14px;
+}
+
+.guest-access-metric strong {
+    display: block;
+    font-size: 24px;
+    margin: 5px 0 0;
+    color: #172d46;
+}
+
+.guest-access-metric span {
+    color: #64748b;
+    font-size: 13px;
+}
+
+.guest-access-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 16px;
+}
+
+.guest-access-actions button {
+    margin: 0;
+}
+
+.guest-access-table {
+    overflow-x: auto;
+}
+
+.guest-access-table table {
+    min-width: 470px;
+}
+
+.guest-access-ok {
+    color: #15803d;
+    font-weight: 600;
+}
+
+.guest-access-warning {
+    color: #a15b0a;
+    font-weight: 600;
+}
+
+.guest-access-muted {
+    color: #64748b;
+}
+
+#guest-access-message {
+    line-height: 1.5;
+    margin-bottom: 0;
+}
+
+@media (max-width: 650px) {
+    .guest-access-selector {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    .guest-access-details {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    .guest-access-summary {
+        gap: 6px;
+    }
+    .guest-access-metric {
+        padding: 10px;
+    }
+    .guest-access-metric strong {
+        font-size: 20px;
+    }
+}
+
 </style>
         </head>
         <body>
@@ -3166,19 +3408,320 @@ fetch("a101-status")
             <section id="page-guest-access" class="page-section">
                 <h2>Guest Access Management</h2>
 
-                <p>Manage guest PINs and scheduled door access.</p>
+                <div class="guest-access-notice">
+                    <strong>Preview mode.</strong>
+                    Review reservation schedules and assigned locks.
+                    Live guest PIN programming is disabled until physical
+                    keypad and multi-lock testing are complete.
+                </div>
 
-                <h3>Automatic Guest Access</h3>
+                <div class="guest-access-card">
+                    <div class="guest-access-selector">
+                        <div>
+                            <label for="guest-access-reservation">Reservation</label>
+                            <select id="guest-access-reservation" disabled>
+                                <option value="">Select a reservation</option>
+                            </select>
+                        </div>
+                        <button type="button" id="guest-access-refresh">Refresh Status</button>
+                    </div>
+                    <p id="guest-access-message" role="status" aria-live="polite">
+                        Select a reservation to view its access plan.
+                    </p>
+                </div>
 
-                <p>Default check-in: 2:30 PM</p>
-                <p>Default checkout: 11:30 AM</p>
-                <p>Guest PIN length: 4 digits</p>
-                <p>Automation status: Not configured</p>
+                <div id="guest-access-detail-panel" hidden>
+                    <div class="guest-access-card">
+                        <h3>Reservation &amp; Access Window</h3>
+                        <dl class="guest-access-details">
+                            <div>
+                                <dt>Guest</dt>
+                                <dd id="guest-access-name"></dd>
+                            </div>
+                            <div>
+                                <dt>Reservation Status</dt>
+                                <dd id="guest-access-state"></dd>
+                            </div>
+                            <div>
+                                <dt>Access Starts (Central Time)</dt>
+                                <dd id="guest-access-start"></dd>
+                            </div>
+                            <div>
+                                <dt>Access Ends (Central Time)</dt>
+                                <dd id="guest-access-end"></dd>
+                            </div>
+                            <div class="guest-access-wide">
+                                <dt>Reserved Rooms</dt>
+                                <dd id="guest-access-rooms"></dd>
+                            </div>
+                        </dl>
+                        <div class="guest-access-summary">
+                            <div class="guest-access-metric">
+                                <span>Assigned Locks</span>
+                                <strong id="guest-access-door-count">0</strong>
+                            </div>
+                            <div class="guest-access-metric">
+                                <span>Enabled Locks</span>
+                                <strong id="guest-access-enabled-count">0</strong>
+                            </div>
+                            <div class="guest-access-metric">
+                                <span>Verified Programming</span>
+                                <strong id="guest-access-verified-count">0</strong>
+                            </div>
+                        </div>
 
-                <h3>Guest Access Schedule</h3>
+                        <h3>Guest PIN</h3>
+                        <p id="guest-access-pin-status" class="guest-access-muted">
+                            PIN not available in preview mode.
+                        </p>
+                        <p>One four-digit PIN for all assigned doors.
+                            The PIN may be programmed ahead of arrival, with access
+                            limited to the reservation dates and times.</p>
+                        <div class="guest-access-actions">
+                            <button type="button" disabled>Program Guest PIN</button>
+                            <button type="button" disabled>Show Guest PIN</button>
+                            <button type="button" disabled>Remove Guest Access</button>
+                        </div>
+                    </div>
 
-                <p>Guest access scheduling is under development.</p>
+                    <div class="guest-access-card">
+                        <h3>Assigned Locks</h3>
+                        <p class="guest-access-muted">
+                            Shared suite doors are listed once. Enabled status is
+                            the saved lock configuration, not a live connectivity check.
+                        </p>
+                        <div class="guest-access-table">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th scope="col">Door</th>
+                                        <th scope="col">Configuration</th>
+                                        <th scope="col">Programming Status</th>
+                                        <th scope="col">Verification</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="guest-access-door-list"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
             </section>
+<script>
+let guestAccessReservations = [];
+let guestAccessRequest = 0;
+let guestAccessListRequest = 0;
+
+function guestAccessElement(id) {
+    return document.getElementById("guest-access-" + id);
+}
+
+function formatGuestAccessTime(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return "Invalid schedule";
+    return new Intl.DateTimeFormat("en-US", {
+        timeZone: "America/Chicago",
+        month: "short", day: "numeric", year: "numeric",
+        hour: "numeric", minute: "2-digit", hour12: true,
+        timeZoneName: "short"
+    }).format(date);
+}
+
+function guestAccessLocalNow() {
+    const parts = Object.fromEntries(
+        new Intl.DateTimeFormat("en-US", {
+            timeZone: "America/Chicago",
+            year: "numeric", month: "2-digit", day: "2-digit",
+            hour: "2-digit", minute: "2-digit", hourCycle: "h23"
+        }).formatToParts(new Date()).map(part => [part.type, part.value])
+    );
+    return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+}
+
+function guestAccessReservationGroup(reservation, now) {
+    if (reservation.status === "Cancelled") return 3;
+    if (reservation.status === "Completed" || reservation.checkout <= now) return 2;
+    return reservation.checkin > now ? 1 : 0;
+}
+
+// Stored reservation times have no offset: display them as entered rather
+// than interpreting them in the front-desk browser's local timezone.
+function guestAccessOptionDate(value) {
+    if (!value) return "";
+    const date = new Date(value + "Z");
+    if (Number.isNaN(date.getTime())) return value;
+    return new Intl.DateTimeFormat("en-US", {
+        timeZone: "UTC", month: "short", day: "numeric", year: "numeric"
+    }).format(date);
+}
+
+function guestAccessDoorName(id) {
+    const parts = String(id).split("_");
+    if (parts[1] === "main") return parts[0] + " Main";
+    if (parts.length >= 2 && /^[1-4]$/.test(parts[1])) {
+        return parts[0] + " Room " + parts[1] +
+            (parts[2] === "out" ? " Outside" : "");
+    }
+    return String(id).replace(/_/g, " ");
+}
+
+function renderGuestAccessPlan(reservation, plan) {
+    guestAccessElement("name").textContent = reservation.guest_name;
+    guestAccessElement("state").textContent = plan.status;
+    guestAccessElement("start").textContent = formatGuestAccessTime(plan.start);
+    guestAccessElement("end").textContent = formatGuestAccessTime(plan.end);
+    guestAccessElement("rooms").textContent =
+        reservation.rooms && reservation.rooms.length
+            ? reservation.rooms.join(", ") : (reservation.room || "Unassigned");
+    guestAccessElement("door-count").textContent = plan.door_count;
+    guestAccessElement("enabled-count").textContent =
+        plan.doors.filter(door => door.enabled && door.entity_id).length;
+    guestAccessElement("verified-count").textContent =
+        plan.verified_door_count + " / " + plan.door_count;
+
+    let readiness;
+    if (plan.status === "Cancelled" || plan.status === "Completed") {
+        readiness = "Reservation closed. Do not issue a PIN.";
+    } else if (plan.expired) {
+        readiness = "Access window has ended. Do not issue a PIN.";
+    } else if (plan.status === "Review" || plan.status === "Removing") {
+        readiness = "Access requires review. Do not issue a PIN.";
+    } else if (!plan.door_count) {
+        readiness = "No assigned locks. Review this reservation.";
+    } else if (!plan.all_doors_configured_and_enabled) {
+        readiness = plan.unavailable_doors.length +
+            " assigned lock(s) not enabled or configured. All assigned locks are required.";
+    } else {
+        readiness = "All assigned locks are enabled. Live programming remains disabled.";
+    }
+    guestAccessElement("pin-status").textContent = readiness;
+
+    const rows = guestAccessElement("door-list");
+    rows.replaceChildren();
+    for (const door of plan.doors) {
+        const row = rows.insertRow();
+        row.insertCell().textContent = guestAccessDoorName(door.door_id);
+        const config = row.insertCell();
+        config.textContent = !door.entity_id ? "Not configured" :
+            (door.enabled ? "Enabled" : "Not enabled");
+        config.className = door.enabled && door.entity_id
+            ? "guest-access-ok" : "guest-access-warning";
+        const status = row.insertCell();
+        status.textContent = door.programming_status === "Pending"
+            ? "Not programmed" : (door.programming_status || "Unknown");
+        if (["Uncertain", "Failed", "Programming", "Removing"].includes(door.programming_status)) {
+            status.className = "guest-access-warning";
+        }
+        const verified = row.insertCell();
+        verified.textContent = door.verified
+            ? "Previously verified" :
+            (door.programming_status === "Removed" ? "Removed" : "Not verified");
+        verified.className = door.verified ? "guest-access-ok" : "guest-access-muted";
+    }
+    if (!plan.doors.length) {
+        const cell = rows.insertRow().insertCell();
+        cell.colSpan = 4;
+        cell.textContent = "No assigned locks.";
+    }
+    guestAccessElement("detail-panel").hidden = false;
+}
+
+async function loadGuestAccessPlan() {
+    const request = ++guestAccessRequest;
+    const select = guestAccessElement("reservation");
+    const reservation = guestAccessReservations.find(
+        item => String(item.id) === select.value
+    );
+    guestAccessElement("detail-panel").hidden = true;
+    const message = guestAccessElement("message");
+    if (!reservation) {
+        message.textContent = "Select a reservation to view its access plan.";
+        return;
+    }
+    message.textContent = "Loading access plan...";
+    try {
+        const result = await fetch(
+            "guest-access-plan?reservation_id=" + encodeURIComponent(String(reservation.id)),
+            {cache: "no-store"}
+        );
+        if (!result.ok) {
+            if (result.status === 403) throw new Error("Administrator login required.");
+            if (result.status === 409) throw new Error("Reservation or access schedule needs review.");
+            throw new Error("Unable to load guest access plan.");
+        }
+        const plan = await result.json();
+        if (request !== guestAccessRequest) return;
+        renderGuestAccessPlan(reservation, plan);
+        message.textContent = "Showing " + reservation.reservation_number +
+            " — saved access status.";
+    } catch (error) {
+        if (request !== guestAccessRequest) return;
+        message.textContent = error.message || "Unable to load guest access plan.";
+    }
+}
+
+async function loadGuestAccessReservations() {
+    const request = ++guestAccessListRequest;
+    ++guestAccessRequest;
+    const select = guestAccessElement("reservation");
+    const previous = select.value;
+    const refresh = guestAccessElement("refresh");
+    select.disabled = true;
+    refresh.disabled = true;
+    guestAccessElement("detail-panel").hidden = true;
+    guestAccessElement("message").textContent = "Loading reservations...";
+    try {
+        const result = await fetch("reservations", {cache: "no-store"});
+        if (!result.ok) throw new Error("Unable to load reservations.");
+        const data = await result.json();
+        if (request !== guestAccessListRequest) return;
+        const now = guestAccessLocalNow();
+        guestAccessReservations = (data.reservations || []).slice().sort((a, b) => {
+            const groupA = guestAccessReservationGroup(a, now);
+            const groupB = guestAccessReservationGroup(b, now);
+            if (groupA !== groupB) return groupA - groupB;
+            return groupA >= 2 ? b.checkin.localeCompare(a.checkin)
+                : a.checkin.localeCompare(b.checkin);
+        });
+        select.replaceChildren();
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = guestAccessReservations.length
+            ? "Select a reservation" : "No saved reservations";
+        select.appendChild(placeholder);
+        for (const reservation of guestAccessReservations) {
+            const option = document.createElement("option");
+            option.value = String(reservation.id);
+            option.textContent = reservation.reservation_number + " — " +
+                reservation.guest_name + " — " +
+                guestAccessOptionDate(reservation.checkin) +
+                " (" + reservation.status + ")";
+            select.appendChild(option);
+        }
+        if (!guestAccessReservations.length) {
+            guestAccessElement("message").textContent =
+                "No saved reservations. Create one on the New Reservation page.";
+            return;
+        }
+        select.disabled = false;
+        const defaultReservation = guestAccessReservations.find(
+            reservation => guestAccessReservationGroup(reservation, now) < 2
+        );
+        select.value = guestAccessReservations.some(
+            reservation => String(reservation.id) === previous
+        ) ? previous : (defaultReservation ? String(defaultReservation.id) : "");
+        await loadGuestAccessPlan();
+    } catch (error) {
+        if (request !== guestAccessListRequest) return;
+        select.replaceChildren(new Option("Unable to load reservations", ""));
+        guestAccessElement("message").textContent = "Unable to load reservations.";
+    } finally {
+        if (request === guestAccessListRequest) refresh.disabled = false;
+    }
+}
+
+guestAccessElement("reservation").addEventListener("change", loadGuestAccessPlan);
+guestAccessElement("refresh").addEventListener("click", loadGuestAccessReservations);
+</script>
             <section id="page-management-codes" class="page-section">
                 <h2>Management Codes</h2>
 
@@ -3549,6 +4092,9 @@ fetch("a101-status")
                                 button.dataset.page === pageName
                             );
                         });
+                    if (pageName === "guest-access") {
+                        loadGuestAccessReservations();
+                    }
                 }
 
                 document.querySelectorAll("#main-navigation button")
