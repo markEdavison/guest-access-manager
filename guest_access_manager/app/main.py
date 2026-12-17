@@ -27,6 +27,7 @@ from database import update_management_code
 from database import revoke_management_code
 from database import get_management_code_pin
 from guest_service import get_guest_access_status
+from management_schedule import get_management_schedule
 from guest_jobs import (
     guest_jobs, plan_revision, GuestJobError, ACTIONS,
     initialize_checkout_tracking, checkout_status
@@ -1363,6 +1364,50 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 print("A101 status check failed:", type(error).__name__, flush=True)
                 self.send_error(502, "Unable to read A101 status")
             return
+        if self.path.partition("?")[0] == "/management-schedule":
+            from http.cookies import SimpleCookie
+            from sessions import get_session_user
+
+            cookies = SimpleCookie()
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+                session = cookies.get("gam_session")
+                token = session.value if session else None
+            except Exception:
+                token = None
+
+            user = get_session_user(token)
+            if not user or user.get("role") != "admin":
+                self._guest_json(403, {"error": "Administrator access required"})
+                return
+
+            try:
+                query = parse_qs(
+                    self.path.partition("?")[2],
+                    keep_blank_values=True, max_num_fields=2
+                )
+                values = query.get("code_id", [])
+                if (
+                    set(query) != {"code_id"} or len(values) != 1
+                    or not values[0].isascii() or not values[0].isdigit()
+                    or len(values[0]) > 18 or int(values[0]) < 1
+                ):
+                    raise ValueError
+                code_id = int(values[0])
+            except ValueError:
+                self._guest_json(400, {"error": "Invalid management code ID"})
+                return
+
+            try:
+                plan = get_management_schedule(code_id)
+                self._guest_json(200, plan)
+            except ValueError:
+                self._guest_json(409, {"error": "Management code or schedule needs review"})
+            except Exception as error:
+                print("Management schedule preview failed:", type(error).__name__, flush=True)
+                self._guest_json(500, {"error": "Unable to calculate management schedule"})
+            return
+
         if self.path == "/management-codes":
             from http.cookies import SimpleCookie
             from sessions import get_session_user
@@ -2605,6 +2650,70 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
 #management-pilot-message {
     min-height: 1.3em;
     margin-bottom: 0;
+}
+
+#management-schedule-card {
+    border: 1px solid #dce3eb;
+    border-radius: 10px;
+    background: white;
+    padding: 20px;
+    margin-top: 24px;
+}
+
+#management-schedule-card h3 {
+    margin: 0 0 12px;
+}
+
+.management-schedule-selector {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px;
+    align-items: end;
+    margin-bottom: 12px;
+}
+
+.management-schedule-selector select {
+    width: 100%;
+}
+
+.management-schedule-tables {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    margin-top: 20px;
+}
+
+.management-schedule-scroll {
+    max-height: 360px;
+    overflow: auto;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+}
+
+.management-schedule-scroll table {
+    min-width: 340px;
+}
+
+.management-schedule-scroll th {
+    position: sticky;
+    top: 0;
+}
+
+#management-schedule-details[hidden],
+#management-schedule-warning[hidden] {
+    display: none;
+}
+
+@media (max-width: 800px) {
+    .management-schedule-tables {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+@media (max-width: 650px) {
+    .management-schedule-selector {
+        grid-template-columns: minmax(0, 1fr);
+    }
 }
 
 #management-pilot-window[hidden],
@@ -4348,6 +4457,105 @@ window.addEventListener("pagehide", stopGuestAccessView);
                         
                     </form>
 
+                    <section id="management-schedule-card"
+                        aria-labelledby="management-schedule-heading">
+                        <h3 id="management-schedule-heading">Recurring Management Access</h3>
+                        <div class="guest-access-notice">
+                            <strong>Preview mode.</strong> Review upcoming timed access
+                            windows and assigned locks. No recurring access is programmed yet.
+                        </div>
+
+                        <div class="management-schedule-selector">
+                            <div class="form-field">
+                                <label for="management-schedule-select">Saved management code</label>
+                                <select id="management-schedule-select" disabled>
+                                    <option value="">Select a management code</option>
+                                </select>
+                            </div>
+                            <button id="management-schedule-refresh" type="button"
+                                class="secondary-button">Refresh Schedule</button>
+                        </div>
+                        <p id="management-schedule-message" role="status" aria-live="polite">
+                            Select a saved management code to preview its schedule.
+                        </p>
+
+                        <div id="management-schedule-details" hidden>
+                            <dl class="guest-access-details">
+                                <div>
+                                    <dt>Allowed Days</dt>
+                                    <dd id="management-schedule-days"></dd>
+                                </div>
+                                <div>
+                                    <dt>Access Hours (Central Time)</dt>
+                                    <dd id="management-schedule-hours"></dd>
+                                </div>
+                                <div>
+                                    <dt>Effective Date</dt>
+                                    <dd id="management-schedule-effective"></dd>
+                                </div>
+                                <div>
+                                    <dt>Expiration Date (inclusive)</dt>
+                                    <dd id="management-schedule-expiration"></dd>
+                                </div>
+                            </dl>
+                            <div class="guest-access-summary">
+                                <div class="guest-access-metric">
+                                    <span>Assigned Locks</span>
+                                    <strong id="management-schedule-doors">0</strong>
+                                </div>
+                                <div class="guest-access-metric">
+                                    <span>Enabled Locks</span>
+                                    <strong id="management-schedule-enabled">0</strong>
+                                </div>
+                                <div class="guest-access-metric">
+                                    <span>Verified Programming</span>
+                                    <strong id="management-schedule-verified">0</strong>
+                                </div>
+                            </div>
+
+                            <p id="management-schedule-readiness" role="status"></p>
+                            <p id="management-schedule-warning" class="management-error" hidden></p>
+                            <button type="button" id="management-schedule-activate" disabled>
+                                Activate Recurring Access
+                            </button>
+                            <p class="management-notice">
+                                Each authorized interval will use a native temporary lock code.
+                                Consecutive full days are combined into windows of up to seven
+                                days. A later window must be programmed after the previous
+                                one is cleared; a permanent code is never used as a fallback.
+                            </p>
+
+                            <div class="management-schedule-tables">
+                                <div>
+                                    <h3>Upcoming Access Windows</h3>
+                                    <div class="management-schedule-scroll">
+                                        <table>
+                                            <thead><tr>
+                                                <th scope="col">Starts</th>
+                                                <th scope="col">Ends</th>
+                                                <th scope="col">Policy</th>
+                                            </tr></thead>
+                                            <tbody id="management-schedule-windows"></tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                                <div>
+                                    <h3>Assigned Locks</h3>
+                                    <div class="management-schedule-scroll">
+                                        <table>
+                                            <thead><tr>
+                                                <th scope="col">Door</th>
+                                                <th scope="col">Configuration</th>
+                                                <th scope="col">Programming</th>
+                                            </tr></thead>
+                                            <tbody id="management-schedule-door-list"></tbody>
+                                        </table>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </section>
+
                     <section id="management-pilot-card"
                         aria-labelledby="management-pilot-heading">
                         <h3 id="management-pilot-heading">A101 Main — Timed PIN Test</h3>
@@ -4479,6 +4687,9 @@ window.addEventListener("pagehide", stopGuestAccessView);
             loadSavedReservations();
         }
         if (pageName !== "management-codes") {
+            if (typeof stopManagementSchedulePreview === "function") {
+                stopManagementSchedulePreview();
+            }
             if (typeof hideManagementPilotPin === "function") {
                 hideManagementPilotPin();
             }
@@ -4515,6 +4726,10 @@ window.addEventListener("pagehide", stopGuestAccessView);
                         });
                     if (pageName === "guest-access") {
                         loadGuestAccessReservations();
+                    }
+                    if (pageName === "management-codes" &&
+                        typeof loadManagementSchedule === "function") {
+                        loadManagementSchedule();
                     }
                 }
 
@@ -5431,6 +5646,170 @@ window.addEventListener("pagehide", stopGuestAccessView);
         }
     }
 
+    let managementScheduleRequest = 0;
+
+    function managementScheduleElement(suffix) {
+        return document.getElementById("management-schedule-" + suffix);
+    }
+
+    function managementSchedulePageActive() {
+        return document.getElementById("page-management-codes").classList.contains("active");
+    }
+
+    function stopManagementSchedulePreview() {
+        ++managementScheduleRequest;
+        managementScheduleElement("details").hidden = true;
+        managementScheduleElement("refresh").disabled = false;
+    }
+
+    function managementPolicyDate(value) {
+        if (!value) return "No expiration";
+        const date = new Date(value + "T00:00:00Z");
+        if (Number.isNaN(date.getTime())) return value;
+        return new Intl.DateTimeFormat("en-US", {
+            timeZone: "UTC", month: "short", day: "numeric", year: "numeric"
+        }).format(date);
+    }
+
+    function managementPolicyTime(value) {
+        if (!value) return "";
+        const [hour, minute] = value.split(":").map(Number);
+        if (!Number.isInteger(hour) || !Number.isInteger(minute)) return value;
+        return (hour % 12 || 12) + ":" + String(minute).padStart(2, "0") +
+            (hour < 12 ? " AM" : " PM");
+    }
+
+    function renderManagementScheduleOptions(codes) {
+        const select = managementScheduleElement("select");
+        const previous = select.value;
+        stopManagementSchedulePreview();
+        select.replaceChildren();
+        const usable = codes.filter(code =>
+            code.status !== "Revoked" &&
+            !code.code_name.trim().toUpperCase().startsWith("TEST ")
+        );
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = usable.length
+            ? "Select a management code" : "No recurring management codes saved";
+        select.appendChild(placeholder);
+
+        for (const code of usable) {
+            const option = document.createElement("option");
+            option.value = String(code.id);
+            option.textContent = code.code_name;
+            select.appendChild(option);
+        }
+        select.disabled = !usable.length;
+        if (usable.length) {
+            select.value = usable.some(code => String(code.id) === previous)
+                ? previous : String(usable[0].id);
+        }
+        if (managementSchedulePageActive()) loadManagementSchedule();
+    }
+
+    function renderManagementSchedule(plan) {
+        const dayNames = {
+            "1": "Mon", "2": "Tue", "3": "Wed", "4": "Thu",
+            "5": "Fri", "6": "Sat", "7": "Sun"
+        };
+        const days = plan.allowed_days.slice().sort();
+        managementScheduleElement("days").textContent =
+            days.length === 7 ? "Every day" : days.map(day => dayNames[day] || day).join(", ");
+        managementScheduleElement("hours").textContent = plan.all_day ? "24 hours" :
+            managementPolicyTime(plan.start_time) + " – " + managementPolicyTime(plan.end_time);
+        managementScheduleElement("effective").textContent = managementPolicyDate(plan.effective_date);
+        managementScheduleElement("expiration").textContent = managementPolicyDate(plan.expiration_date);
+        managementScheduleElement("doors").textContent = plan.door_count;
+        managementScheduleElement("enabled").textContent = plan.enabled_door_count;
+        managementScheduleElement("verified").textContent =
+            plan.doors.filter(door => door.verified).length + " / " + plan.door_count;
+        const ready = managementScheduleElement("readiness");
+        ready.textContent = plan.readiness;
+        ready.className = plan.configuration_ready ? "management-success" : "management-pending";
+
+        const warning = managementScheduleElement("warning");
+        warning.hidden = !plan.review_dates.length;
+        warning.textContent = plan.review_dates.length
+            ? "Daylight-saving time boundary needs review; no window calculated for " +
+                plan.review_dates.map(managementPolicyDate).join(", ") + "."
+            : "";
+
+        const windows = managementScheduleElement("windows");
+        windows.replaceChildren();
+        for (const window of plan.windows) {
+            const row = windows.insertRow();
+            row.insertCell().textContent = formatGuestAccessTime(window.start);
+            row.insertCell().textContent = formatGuestAccessTime(window.end);
+            row.insertCell().textContent = window.state;
+        }
+        if (!plan.windows.length) {
+            const cell = windows.insertRow().insertCell();
+            cell.colSpan = 3;
+            cell.textContent = "No future authorized windows.";
+        }
+
+        const doors = managementScheduleElement("door-list");
+        doors.replaceChildren();
+        for (const door of plan.doors) {
+            const row = doors.insertRow();
+            row.insertCell().textContent = guestAccessDoorName(door.door_id);
+            const config = row.insertCell();
+            config.textContent = !door.configured ? "Not configured" :
+                door.enabled ? "Enabled" : "Not enabled";
+            config.className = door.configured && door.enabled
+                ? "management-success" : "management-pending";
+            const status = row.insertCell();
+            status.textContent = door.programming_status === "Pending"
+                ? "Not programmed" : door.programming_status;
+            if (door.programming_status === "Uncertain") status.className = "management-error";
+        }
+        if (!plan.doors.length) {
+            const cell = doors.insertRow().insertCell();
+            cell.colSpan = 3;
+            cell.textContent = "No assigned doors.";
+        }
+        managementScheduleElement("details").hidden = false;
+    }
+
+    async function loadManagementSchedule() {
+        const request = ++managementScheduleRequest;
+        const select = managementScheduleElement("select");
+        const message = managementScheduleElement("message");
+        managementScheduleElement("details").hidden = true;
+        if (!managementSchedulePageActive()) return;
+        if (!select.value) {
+            message.textContent = "Select a saved management code to preview its schedule.";
+            managementScheduleElement("refresh").disabled = false;
+            return;
+        }
+        const code_id = select.value;
+        managementScheduleElement("refresh").disabled = true;
+        message.textContent = "Calculating authorized access windows...";
+        try {
+            const response = await fetch(
+                "management-schedule?code_id=" + encodeURIComponent(code_id),
+                {cache: "no-store"}
+            );
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || "Unable to retrieve management schedule.");
+            if (request !== managementScheduleRequest || !managementSchedulePageActive()) return;
+            renderManagementSchedule(data);
+            message.textContent = data.name + " — saved policy preview, not live lock access.";
+        } catch (error) {
+            if (request === managementScheduleRequest && managementSchedulePageActive()) {
+                message.textContent = error.message || "Unable to load management schedule.";
+            }
+        } finally {
+            if (request === managementScheduleRequest) {
+                managementScheduleElement("refresh").disabled = false;
+            }
+        }
+    }
+
+    managementScheduleElement("select").addEventListener("change", loadManagementSchedule);
+    managementScheduleElement("refresh").addEventListener("click", loadManagementSchedule);
+
     // The pilot shares the existing busy flag, preventing concurrent
     // management writes from the same browser.
     let managementPilotTests = new Map();
@@ -5679,6 +6058,7 @@ window.addEventListener("pagehide", stopGuestAccessView);
 
             if (!doorData.can_manage) {
                 renderManagementPilot([]);
+                renderManagementScheduleOptions([]);
                 content.hidden = true;
                 message.hidden = false;
                 message.textContent = "Administrator access required.";
@@ -5697,6 +6077,7 @@ window.addEventListener("pagehide", stopGuestAccessView);
 
             renderManagementDoors(doorData.doors);
             renderManagementPilot(data.pilot_tests || []);
+            renderManagementScheduleOptions(data.codes || []);
 
             const container = document.getElementById(
                 "saved-management-codes"
@@ -5818,6 +6199,7 @@ window.addEventListener("pagehide", stopGuestAccessView);
 
         } catch (error) {
             renderManagementPilot([]);
+            renderManagementScheduleOptions([]);
             content.hidden = true;
             message.hidden = false;
             message.textContent = "Unable to load management codes.";
