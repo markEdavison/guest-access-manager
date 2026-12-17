@@ -1354,7 +1354,42 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 .suite-room-grid .room-option input {
                     flex-shrink: 0;
                 }
+#saved-reservations .reservation-edit,
+#saved-reservations .reservation-cancel {
+    width: 80px;
+    padding: 7px 10px;
+    margin: 2px 4px;
+    font-size: 13px;
+    font-weight: 600;
+    border-radius: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+}
 
+#saved-reservations .reservation-edit {
+    background: #2563eb;
+    color: white;
+    border: 1px solid #2563eb;
+}
+
+#saved-reservations .reservation-cancel {
+    background: white;
+    color: #dc2626;
+    border: 1px solid #dc2626;
+}
+
+#saved-reservations .reservation-edit:hover {
+    background: #1d4ed8;
+}
+
+#saved-reservations .reservation-cancel:hover {
+    background: #fef2f2;
+}
+
+#saved-reservations button:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+}
             </style>
         </head>
         <body>
@@ -1761,6 +1796,24 @@ fetch("configuration-summary")
             </section>
 
 <script>
+function formatReservationDate(value) {
+    if (!value) return "";
+
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) {
+        return value;
+    }
+
+    return date.toLocaleString("en-US", {
+        month: "short",
+        day: "numeric",
+        year: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true
+    });
+}
 fetch("reservations")
     .then(response => {
         if (!response.ok) {
@@ -1808,8 +1861,8 @@ fetch("reservations")
                     ? reservation.rooms.join(", ")
                     : (reservation.room || "Unassigned"),
                 reservation.door_count ?? 0,
-                reservation.checkin,
-                reservation.checkout,
+                formatReservationDate(reservation.checkin),
+                formatReservationDate(reservation.checkout),
                 reservation.status
             ];
             values.forEach(value => {
@@ -1821,6 +1874,7 @@ fetch("reservations")
             const editButton = document.createElement("button");
             editButton.textContent = "Edit";
             editButton.type = "button";
+            editButton.className = "reservation-edit";
             
             editButton.disabled = reservation.status !== "Pending";
 
@@ -1879,7 +1933,8 @@ fetch("reservations")
             const cancelButton = document.createElement("button");
             cancelButton.textContent = "Cancel";
             cancelButton.type = "button";
-
+            cancelButton.className = "reservation-cancel";
+            
             cancelButton.disabled = reservation.status !== "Pending";
 
             cancelButton.addEventListener("click", () => {
@@ -1910,11 +1965,17 @@ fetch("reservations")
             document.body.appendChild(form);
             form.submit();
         });
-            cancelButton.style.marginLeft = "8px";
+            const buttonGroup = document.createElement("div");
+            buttonGroup.style.display = "flex";
+            buttonGroup.style.alignItems = "center";
+            buttonGroup.style.justifyContent = "center";
+            buttonGroup.style.gap = "4px";
+            buttonGroup.style.flexWrap = "nowrap";
 
-            actions.appendChild(editButton);
-            actions.appendChild(cancelButton);            
-        });
+            buttonGroup.appendChild(editButton);
+            buttonGroup.appendChild(cancelButton);
+
+            actions.appendChild(buttonGroup);        });
 
         container.appendChild(table);
     })
@@ -1991,7 +2052,7 @@ fetch("a101-status")
 
                 <p>Default check-in: 2:30 PM</p>
                 <p>Default checkout: 11:30 AM</p>
-                <p>Guest PIN length: 6 digits</p>
+                <p>Guest PIN length: 4 digits</p>
                 <p>Automation status: Not configured</p>
 
                 <h3>Guest Access Schedule</h3>
