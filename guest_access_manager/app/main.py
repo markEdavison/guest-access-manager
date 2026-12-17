@@ -984,7 +984,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 self.send_error(500, "Unable to retrieve management codes")
 
             return
-            if self.path == "/doors":
+        if self.path == "/doors":
             from http.cookies import SimpleCookie
             from sessions import get_session_user
 
