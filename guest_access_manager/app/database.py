@@ -853,7 +853,7 @@ def set_door_enabled(door_id, enabled):
 
     finally:
         connection.close()
- def get_management_codes():
+def get_management_codes():
     connection = get_connection()
 
     try:
