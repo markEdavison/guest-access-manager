@@ -27,6 +27,7 @@ from database import update_management_code
 from database import revoke_management_code
 from database import get_management_code_pin
 from guest_service import get_guest_access_status
+from guest_email import get_guest_email_preview, sample_email
 from management_schedule import get_management_schedule
 from management_service import initialize_management_runtime, get_management_runtime
 from management_jobs import management_renewal
@@ -1703,6 +1704,14 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 output["revision"] = plan_revision(plan)
                 output.update(job_state)
                 output["checkout_cleanup"] = checkout_status(plan)
+                try:
+                    output["email"] = get_guest_email_preview(reservation_id)
+                    output["email"]["sample"] = sample_email()
+                except ValueError:
+                    output["email"] = {
+                        "available": False,
+                        "message": "Email preview unavailable; review the saved reservation"
+                    }
                 output["doors"] = [
                     {
                         "door_id": door["door_id"],
@@ -2811,6 +2820,75 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
 }
 
 
+/* Guest confirmation email */
+#guest-access-email-card .guest-email-envelope {
+    border: 1px solid #dce3eb;
+    border-radius: 8px;
+    padding: 16px;
+    background: #f8fafc;
+    margin: 12px 0;
+}
+#guest-access-email-card .guest-email-header {
+    margin: 0 0 12px;
+    display: grid;
+    grid-template-columns: 70px minmax(0, 1fr);
+    gap: 6px 12px;
+}
+#guest-access-email-card .guest-email-header dt {
+    font-size: 13px;
+    font-weight: 600;
+    color: #64748b;
+}
+#guest-access-email-card .guest-email-header dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+    color: #172d46;
+}
+#guest-access-email-body,
+#guest-access-email-sample-body {
+    font: inherit;
+    font-size: 14px;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    padding: 16px;
+    margin: 0;
+    background: white;
+    border: 1px solid #e2e8f0;
+    border-radius: 6px;
+}
+#guest-access-email-card .guest-email-test-actions {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    align-items: flex-end;
+}
+#guest-access-email-card .guest-email-test-address {
+    flex: 1 1 240px;
+    min-width: 0;
+}
+#guest-access-email-card .guest-email-test-address input {
+    width: 100%;
+}
+#guest-access-email-card .guest-email-test {
+    border-top: 1px solid #e2e8f0;
+    margin-top: 20px;
+    padding-top: 16px;
+}
+#guest-access-email-card button:disabled {
+    background: #e2e8f0;
+    color: #64748b;
+    cursor: not-allowed;
+}
+#guest-access-email-card details {
+    margin-top: 12px;
+}
+#guest-access-email-card details summary {
+    color: #2463a0;
+    cursor: pointer;
+    margin-bottom: 10px;
+}
+
 /* Guest access work area */
 #page-guest-access [hidden] {
     display: none !important;
@@ -3870,6 +3948,60 @@ fetch("a101-status")
                         </div>
                     </div>
 
+                    <div class="guest-access-card" id="guest-access-email-card">
+                        <h3>Guest Confirmation Email</h3>
+                        <p id="guest-access-email-status" role="status" class="guest-access-muted">
+                            Loading saved reservation details...
+                        </p>
+                        <div id="guest-access-email-preview" hidden>
+                            <div class="guest-email-envelope">
+                                <dl class="guest-email-header">
+                                    <dt>To</dt>
+                                    <dd id="guest-access-email-recipient"></dd>
+                                    <dt>Subject</dt>
+                                    <dd id="guest-access-email-subject"></dd>
+                                </dl>
+                                <pre id="guest-access-email-body"></pre>
+                            </div>
+                            <div class="guest-access-actions">
+                                <button type="button" disabled id="guest-access-email-send">
+                                    Send Guest Email
+                                </button>
+                                <label>
+                                    <input type="checkbox" disabled
+                                        id="guest-access-email-auto">
+                                    Send automatically after verified PIN programming
+                                </label>
+                            </div>
+                            <p class="guest-access-muted">
+                                Live email delivery is not connected. The guest's real PIN
+                                will be included only after every assigned lock is verified.
+                            </p>
+                            <div class="guest-email-test">
+                                <h3>Try a Sample Email</h3>
+                                <p class="guest-access-muted">
+                                    Opens a draft in your default email app with a fictional
+                                    reservation, addressed only to the email you enter.
+                                </p>
+                                <div class="guest-email-test-actions">
+                                    <div class="guest-email-test-address">
+                                        <label for="guest-access-email-test-address">Your test email address</label>
+                                        <input type="email" id="guest-access-email-test-address"
+                                            maxlength="254" autocomplete="email"
+                                            placeholder="your email address" required>
+                                    </div>
+                                    <button type="button" id="guest-access-email-test-open">Open Test Draft</button>
+                                </div>
+                                <p id="guest-access-email-test-message" role="status" aria-live="polite"></p>
+                                <details id="guest-access-email-sample-details">
+                                    <summary>View sample email text</summary>
+                                    <p><strong>Subject:</strong> <span id="guest-access-email-sample-subject"></span></p>
+                                    <pre id="guest-access-email-sample-body"></pre>
+                                </details>
+                            </div>
+                        </div>
+                    </div>
+
                     <div class="guest-access-card">
                         <h3>Assigned Locks</h3>
                         <p class="guest-access-muted">
@@ -3926,6 +4058,7 @@ function stopGuestAccessView() {
     guestAccessPendingReveal = null;
     guestAccessSubmitting = false;
     guestAccessCurrentPlan = null;
+    renderGuestEmailPreview(null);
     hideGuestAccessPin();
 }
 
@@ -4084,6 +4217,47 @@ function guestAccessDoorName(id) {
     return String(id).replace(/_/g, " ");
 }
 
+function renderGuestEmailPreview(email) {
+    const preview = guestAccessElement("email-preview");
+    const status = guestAccessElement("email-status");
+    const ready = Boolean(email && email.available);
+    preview.hidden = !ready;
+    status.textContent = email?.message || "Email preview unavailable";
+    status.className = ready && email.recipient_valid
+        ? "guest-access-muted" : "guest-access-warning";
+    guestAccessElement("email-recipient").textContent = ready
+        ? (email.to || "No valid guest email address") : "";
+    guestAccessElement("email-subject").textContent = ready ? email.subject : "";
+    guestAccessElement("email-body").textContent = ready ? email.body : "";
+    const example = ready ? email.sample : null;
+    guestAccessElement("email-sample-subject").textContent = example?.subject || "";
+    guestAccessElement("email-sample-body").textContent = example?.body || "";
+    guestAccessElement("email-test-open").disabled = !example;
+}
+
+function openGuestEmailTestDraft() {
+    const sample = guestAccessCurrentPlan?.email?.sample;
+    const address = guestAccessElement("email-test-address");
+    const feedback = guestAccessElement("email-test-message");
+    if (!sample || !address.reportValidity()) return;
+    const recipient = address.value.trim();
+    if (/[,;]/.test(recipient) || Array.from(recipient).some(c => c.charCodeAt(0) < 32)) {
+        feedback.textContent = "Enter only your own single test email address.";
+        feedback.className = "guest-access-warning";
+        return;
+    }
+    if (!confirm("Open a fictional test email addressed to " + recipient + "?")) return;
+    const link = document.createElement("a");
+    link.href = "mailto:" + encodeURIComponent(recipient).replace(/%40/g, "@") +
+        "?subject=" + encodeURIComponent(sample.subject) +
+        "&body=" + encodeURIComponent(sample.body);
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    feedback.textContent = "Draft requested; review and send it in your email app. Nothing has been sent by Guest Access Manager.";
+    feedback.className = "guest-access-muted";
+}
+
 function renderGuestAccessPlan(reservation, plan) {
     guestAccessElement("name").textContent = reservation.guest_name;
     guestAccessElement("state").textContent = plan.status;
@@ -4125,6 +4299,7 @@ function renderGuestAccessPlan(reservation, plan) {
     const notice = guestAccessElement("notice");
     notice.hidden = plan.live_programming_enabled;
     guestAccessCurrentPlan = plan;
+    renderGuestEmailPreview(plan.email);
     setGuestAccessButtons(plan);
     if (!plan.can_reveal || plan.busy) hideGuestAccessPin();
 
@@ -4203,6 +4378,8 @@ async function loadGuestAccessPlan(poll = false) {
     if (!guestAccessPageActive()) return;
     if (!poll) {
         guestAccessPendingReveal = null;
+        renderGuestEmailPreview(null);
+        guestAccessElement("email-test-message").textContent = "";
         hideGuestAccessPin();
     }
     guestAccessCurrentPlan = null;
@@ -4248,6 +4425,7 @@ async function loadGuestAccessPlan(poll = false) {
     } catch (error) {
         if (request !== guestAccessRequest || !guestAccessPageActive()) return;
         setGuestAccessButtons(null);
+        renderGuestEmailPreview(null);
         hideGuestAccessPin();
         message.textContent = error.message || "Unable to load guest access plan.";
     }
@@ -4325,6 +4503,7 @@ for (const action of guestAccessActions) {
     guestAccessElement(action).addEventListener("click", () => startGuestAccessAction(action));
 }
 guestAccessElement("hide-pin").addEventListener("click", hideGuestAccessPin);
+guestAccessElement("email-test-open").addEventListener("click", openGuestEmailTestDraft);
 document.addEventListener("visibilitychange", () => {
     if (document.hidden) {
         guestAccessPendingReveal = null;
