@@ -766,3 +766,60 @@ def get_doors():
         """).fetchall()
 
         return [dict(row) for row in rows]
+def set_door_enabled(door_id, enabled):
+    if not isinstance(enabled, bool):
+        raise ValueError("Invalid enabled status")
+
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        door = connection.execute("""
+            SELECT door_id, enabled
+            FROM doors
+            WHERE door_id = ?
+        """, (door_id,)).fetchone()
+
+        if door is None:
+            raise ValueError("Lock not found")
+
+        if not enabled:
+            active_access = connection.execute("""
+                SELECT 1
+                FROM reservation_doors AS rd
+                JOIN reservations AS r
+                    ON r.id = rd.reservation_id
+                WHERE rd.door_id = ?
+                AND (
+                    rd.programming_status != 'Pending'
+                    OR (
+                        r.pin IS NOT NULL
+                        AND r.status NOT IN ('Cancelled', 'Completed')
+                    )
+                )
+                LIMIT 1
+            """, (door_id,)).fetchone()
+
+            if active_access:
+                raise ValueError(
+                    "Cannot disable a lock with programmed "
+                    "or potentially active guest access"
+                )
+
+        connection.execute("""
+            UPDATE doors
+            SET enabled = ?
+            WHERE door_id = ?
+        """, (int(enabled), door_id))
+
+        connection.commit()
+        return True
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+        
