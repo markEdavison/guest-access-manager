@@ -206,7 +206,7 @@ def initialize_database():
             door_names = ["Main", "1", "2", "3", "4"]
 
             if suite_id[1] == "1":
-                door_names.extend(["3 out", "4 out"])
+                door_names.extend(["2 out", "4 out"])
 
             for door_name in door_names:
                 suffix = door_name.lower().replace(" ", "_")
@@ -258,6 +258,104 @@ def initialize_database():
                         door_id
                     ))
 
+        # Correct first-floor outside doors from Room 3 to Room 2.
+        for suite_id in ("A101", "A102", "B101", "B102"):
+            old_door = f"{suite_id}_3_out"
+            new_door = f"{suite_id}_2_out"
+
+            # Do not remove a lock that has been enabled.
+            enabled = connection.execute("""
+                SELECT enabled FROM doors
+                WHERE door_id = ?
+            """, (old_door,)).fetchone()
+
+            if enabled and enabled[0]:
+                raise RuntimeError(
+                    f"Migration blocked: {old_door} is enabled"
+                )
+
+            # Protect reservations with existing programmed access.
+            protected = connection.execute("""
+                SELECT r.id
+                FROM reservations AS r
+                JOIN reservation_rooms AS rr
+                    ON rr.reservation_id = r.id
+                WHERE rr.room_id IN (?, ?)
+                AND r.status NOT IN ('Cancelled', 'Completed')
+                AND (
+                    r.status != 'Pending'
+                    OR r.pin IS NOT NULL
+                    OR EXISTS (
+                        SELECT 1 FROM reservation_doors AS rd
+                        WHERE rd.reservation_id = r.id
+                        AND rd.programming_status != 'Pending'
+                    )
+                )
+                LIMIT 1
+            """, (
+                f"{suite_id}-2",
+                f"{suite_id}-3"
+            )).fetchone()
+
+            if protected:
+                raise RuntimeError(
+                    f"Migration blocked: protected reservation in {suite_id}"
+                )
+
+            # Remove obsolete Room 3 outside door mapping.
+            connection.execute("""
+                DELETE FROM room_doors
+                WHERE door_id = ?
+            """, (old_door,))
+
+            # Remove obsolete door from pending reservations.
+            connection.execute("""
+                DELETE FROM reservation_doors
+                WHERE door_id = ?
+                AND programming_status = 'Pending'
+                AND reservation_id IN (
+                    SELECT id FROM reservations
+                    WHERE status = 'Pending'
+                    AND pin IS NULL
+                )
+            """, (old_door,))
+
+            # Add Room 2 outside door to pending reservations.
+            connection.execute("""
+                INSERT OR IGNORE INTO reservation_doors
+                    (reservation_id, door_id)
+                SELECT r.id, ?
+                FROM reservations AS r
+                JOIN reservation_rooms AS rr
+                    ON rr.reservation_id = r.id
+                WHERE rr.room_id = ?
+                AND r.status = 'Pending'
+                AND r.pin IS NULL
+            """, (
+                new_door,
+                f"{suite_id}-2"
+            ))
+
+            # Remove obsolete configured lock.
+            connection.execute("""
+                DELETE FROM doors
+                WHERE door_id = ?
+            """, (old_door,))
+        # Remove incorrect Room 3 outside doors.
+        for suite_id in ("A101", "A102", "B101", "B102"):
+            old_door = f"{suite_id}_3_out"
+
+            connection.execute("""
+                DELETE FROM room_doors
+                WHERE door_id = ?
+            """, (old_door,))
+
+            connection.execute("""
+                DELETE FROM doors
+                WHERE door_id = ?
+                AND enabled = 0
+            """, (old_door,))
+            
 from datetime import datetime
 
 
