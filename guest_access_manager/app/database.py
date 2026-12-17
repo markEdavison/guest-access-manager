@@ -242,7 +242,7 @@ def initialize_database():
 
                 if (
                     suite_id[1] == "1"
-                    and room_number in (3, 4)
+                    and room_number in (2, 4)
                 ):
                     assigned_doors.append(
                         f"{suite_id}_{room_number}_out"
