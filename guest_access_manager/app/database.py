@@ -739,3 +739,30 @@ def get_required_doors(connection, selected_rooms):
         raise ValueError("No doors configured for selected rooms.")
 
     return [row[0] for row in rows]
+def get_doors():
+    with get_connection() as connection:
+        rows = connection.execute("""
+            SELECT
+                d.door_id,
+                d.suite_id,
+                d.door_name,
+                d.entity_id,
+                d.door_type,
+                d.enabled,
+                s.building,
+                s.floor
+            FROM doors AS d
+            JOIN suites AS s
+                ON s.suite_id = d.suite_id
+            ORDER BY
+                s.building,
+                s.floor,
+                d.suite_id,
+                CASE
+                    WHEN d.door_type = 'common' THEN 0
+                    ELSE 1
+                END,
+                d.door_name
+        """).fetchall()
+
+        return [dict(row) for row in rows]
