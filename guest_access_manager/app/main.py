@@ -28,6 +28,7 @@ from database import revoke_management_code
 from database import get_management_code_pin
 from guest_service import get_guest_access_status
 from management_schedule import get_management_schedule
+from management_service import initialize_management_runtime, get_management_runtime
 from guest_jobs import (
     guest_jobs, plan_revision, GuestJobError, ACTIONS,
     initialize_checkout_tracking, checkout_status
@@ -1400,6 +1401,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
 
             try:
                 plan = get_management_schedule(code_id)
+                plan["runtime"] = get_management_runtime(code_id)
                 self._guest_json(200, plan)
             except ValueError:
                 self._guest_json(409, {"error": "Management code or schedule needs review"})
@@ -4514,6 +4516,8 @@ window.addEventListener("pagehide", stopGuestAccessView);
                             </div>
 
                             <p id="management-schedule-readiness" role="status"></p>
+                            <p id="management-schedule-runtime"></p>
+                            <p id="management-schedule-programmed-window" hidden></p>
                             <p id="management-schedule-warning" class="management-error" hidden></p>
                             <button type="button" id="management-schedule-activate" disabled>
                                 Activate Recurring Access
@@ -5728,6 +5732,16 @@ window.addEventListener("pagehide", stopGuestAccessView);
         ready.textContent = plan.readiness;
         ready.className = plan.configuration_ready ? "management-success" : "management-pending";
 
+        const runtime = plan.runtime;
+        const runtimeLine = managementScheduleElement("runtime");
+        runtimeLine.textContent = "Recurring status: " + runtime.phase + " — " + runtime.message;
+        runtimeLine.className = runtime.phase === "Review" ? "management-error" : "";
+        const programmedWindow = managementScheduleElement("programmed-window");
+        programmedWindow.hidden = !(runtime.window_start && runtime.window_end);
+        programmedWindow.textContent = programmedWindow.hidden ? "" :
+            "Tracked access window: " + formatGuestAccessTime(runtime.window_start) +
+            " – " + formatGuestAccessTime(runtime.window_end);
+
         const warning = managementScheduleElement("warning");
         warning.hidden = !plan.review_dates.length;
         warning.textContent = plan.review_dates.length
@@ -6249,6 +6263,7 @@ window.addEventListener("pagehide", stopGuestAccessView);
 if __name__ == "__main__":
     initialize_database()
     initialize_checkout_tracking()
+    initialize_management_runtime()
 
     from auth import create_staff_user
 
