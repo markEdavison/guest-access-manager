@@ -2132,22 +2132,36 @@ fetch("reservations")
             <section id="page-locks" class="page-section">
                 <h2>Lock Management</h2>
 
-                <h3>Installed Test Lock — A101 Main</h3>
+                <p>Manage configured locks and monitor
+                    Home Assistant connectivity.</p>
 
-                <p>Connection: Home Assistant</p>
+                <div id="lock-summary" class="stats-grid">
+                    Loading lock summary...
+                </div>
 
-                <p>
-                    Lock status:
-                    <strong id="a101-state">Checking...</strong>
-                </p>
+                <h3>Property Locks</h3>
 
-                <h3>A101 Programmed Codes</h3>
+                <div id="property-locks">
+                    Loading configured locks...
+                </div>
 
-                <ul id="a101-codes-list">
-                    <li>Loading...</li>
-                </ul>
+                <details style="margin-top: 24px;">
+                    <summary>Test Lock Diagnostics — A101 Main</summary>
+
+                    <p>Connection: Home Assistant</p>
+
+                    <p>
+                        Lock status:
+                        <strong id="a101-state">Checking...</strong>
+                    </p>
+
+                    <h3>A101 Programmed Codes</h3>
+
+                    <ul id="a101-codes-list">
+                        <li>Loading...</li>
+                    </ul>
+                </details>
             </section>
-
 <script>
 fetch("a101-codes")
   .then(response => {
