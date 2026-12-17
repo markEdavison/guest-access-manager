@@ -687,6 +687,78 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 )
                 self.send_error(502, "Unable to retrieve A101 codes")
             return
+        if self.path == "/lock-status":
+            from http.cookies import SimpleCookie
+            from sessions import get_session_user
+            from urllib.request import Request, urlopen
+
+            cookies = SimpleCookie()
+
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+                session = cookies.get("gam_session")
+                session_token = session.value if session else None
+            except Exception:
+                session_token = None
+
+            if get_session_user(session_token) is None:
+                self.send_error(403, "Staff login required")
+                return
+
+            token = os.environ.get("SUPERVISOR_TOKEN", "")
+
+            request = Request(
+                "http://supervisor/core/api/states",
+                headers={"Authorization": f"Bearer {token}"}
+            )
+
+            try:
+                doors = get_doors()
+
+                with urlopen(request, timeout=10) as response:
+                    states = json.load(response)
+
+                entities = {
+                    entity["entity_id"]: entity
+                    for entity in states
+                    if entity.get("entity_id", "").startswith("lock.")
+                }
+
+                locks = []
+
+                for door in doors:
+                    entity = entities.get(door["entity_id"])
+                    attributes = entity.get("attributes", {}) if entity else {}
+
+                    locks.append({
+                        "door_id": door["door_id"],
+                        "entity_id": door["entity_id"],
+                        "detected": entity is not None,
+                        "state": entity.get("state", "unknown")
+                            if entity else "not_detected",
+                        "battery": attributes.get("battery_level")
+                    })
+
+                data = json.dumps({
+                    "locks": locks
+                }).encode("utf-8")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            except Exception as error:
+                print(
+                    "Lock status check failed:",
+                    type(error).__name__,
+                    flush=True
+                )
+                self.send_error(502, "Unable to retrieve lock status")
+
+            return
         if self.path == "/a101-status":
             from urllib.request import Request, urlopen
 
@@ -1523,6 +1595,34 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     color: #64748b;
     font-size: 12px;
     font-weight: 500;
+}
+.lock-live-status {
+    font-size: 12px;
+    font-weight: 600;
+    margin-top: 6px;
+    color: #64748b;
+}
+
+.live-locked {
+    color: #15803d;
+}
+
+.live-unlocked,
+.live-locking,
+.live-unlocking,
+.live-open,
+.live-opening {
+    color: #b45309;
+}
+
+.live-unavailable,
+.live-jammed {
+    color: #dc2626;
+}
+
+.live-not_detected,
+.live-unknown {
+    color: #94a3b8;
 }
 </style>
         </head>
@@ -2419,16 +2519,23 @@ fetch("a101-status")
             const stats = [
                 ["Configured Locks", doors.length],
                 ["Enabled Locks", enabledCount],
-                ["Disabled Locks", doors.length - enabledCount]
+                ["Disabled Locks", doors.length - enabledCount],
+                ["Detected Locks", "Checking..."],
+                ["Connected Locks", "Checking..."]
             ];
-
             stats.forEach(([label, value]) => {
                 const card = document.createElement("div");
                 card.className = "stat-card";
 
                 const number = document.createElement("h2");
                 number.textContent = value;
+                if (label === "Detected Locks") {
+                    number.id = "detected-lock-count";
+                }
 
+                if (label === "Connected Locks") {
+                    number.id = "connected-lock-count";
+                }
                 const description = document.createElement("p");
                 description.textContent = label;
 
@@ -2475,6 +2582,11 @@ fetch("a101-status")
                     info.appendChild(name);
                     info.appendChild(entity);
 
+                    const liveStatus = document.createElement("div");
+                    liveStatus.className = "lock-live-status";
+                    liveStatus.id = "live-" + door.door_id;
+                    liveStatus.textContent = "Checking...";
+                    info.appendChild(liveStatus);
                     const status = document.createElement("span");
 
                     const enabled = Number(door.enabled) === 1;
@@ -2494,14 +2606,99 @@ fetch("a101-status")
 
                 container.appendChild(card);
             });
+
+            refreshLockStatus();
         })
         .catch(() => {
-            document.getElementById("lock-summary").textContent =
+        document.getElementById("lock-summary").textContent =
                 "Unable to load lock summary.";
 
             document.getElementById("property-locks").textContent =
                 "Unable to load configured locks.";
         });
+</script>
+<script>
+    async function refreshLockStatus() {
+        try {
+            const response = await fetch("lock-status", {
+                cache: "no-store"
+            });
+
+            if (!response.ok) {
+                throw new Error("Status request failed");
+            }
+
+            const data = await response.json();
+
+            let detected = 0;
+            let connected = 0;
+
+            data.locks.forEach(lock => {
+                if (lock.detected) {
+                    detected++;
+                }
+
+                if (
+                    lock.detected &&
+                    !["unavailable", "unknown"].includes(lock.state)
+                ) {
+                    connected++;
+                }
+
+                const element = document.getElementById(
+                    "live-" + lock.door_id
+                );
+
+                if (!element) return;
+
+                const labels = {
+                    locked: "Locked",
+                    unlocked: "Unlocked",
+                    unavailable: "Unavailable",
+                    unknown: "Unknown",
+                    not_detected: "Not Detected",
+                    locking: "Locking",
+                    unlocking: "Unlocking",
+                    jammed: "Jammed",
+                    open: "Open",
+                    opening: "Opening"
+                };
+
+                let label = labels[lock.state] || lock.state;
+
+                if (
+                    lock.battery !== null &&
+                    lock.battery !== undefined
+                ) {
+                    label += " | Battery: " + lock.battery + "%";
+                }
+
+                element.textContent = label;
+                element.className = "lock-live-status live-" + lock.state;
+            });
+
+            document.getElementById("detected-lock-count")
+                .textContent = detected;
+
+            document.getElementById("connected-lock-count")
+                .textContent = connected;
+
+        } catch (error) {
+            document.querySelectorAll(".lock-live-status")
+                .forEach(element => {
+                    element.textContent = "Status unavailable";
+                    element.className = "lock-live-status live-unknown";
+                });
+
+            ["detected-lock-count", "connected-lock-count"]
+                .forEach(id => {
+                    const element = document.getElementById(id);
+                    if (element) element.textContent = "—";
+                });
+        } finally {
+            setTimeout(refreshLockStatus, 30000);
+        }
+    }
 </script>
 
         </body>
