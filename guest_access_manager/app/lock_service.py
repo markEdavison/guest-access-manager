@@ -10,6 +10,7 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from urllib.request import (
     Request, build_opener, HTTPRedirectHandler
 )
@@ -18,6 +19,7 @@ API_BASE = "http://supervisor/core/api/"
 REQUEST_TIMEOUT = 20
 VERIFY_ATTEMPTS = 5
 VERIFY_DELAY = 2
+PROPERTY_TIMEZONE = "America/Chicago"
 
 
 class LockServiceError(RuntimeError):
@@ -201,6 +203,32 @@ def _make_window(start_datetime, end_datetime, allow_permanent):
     return (start, end)
 
 
+def _returned_schedule_utc(value):
+    """Normalize an offset-aware or property-local Schlage readback time.
+
+    On the A101 pilot, Home Assistant returned the time without a UTC
+    offset, in America/Chicago. This fallback applies only to readback,
+    never to requested access times. Reject ambiguous or nonexistent DST
+    times rather than guessing which instant the lock means.
+    """
+    try:
+        dt = value if isinstance(value, datetime) else datetime.fromisoformat(value)
+        if dt.tzinfo is not None and dt.utcoffset() is not None:
+            return dt.astimezone(timezone.utc)
+        zone = ZoneInfo(PROPERTY_TIMEZONE)
+        candidates = set()
+        for fold in (0, 1):
+            local = dt.replace(tzinfo=zone, fold=fold)
+            utc = local.astimezone(timezone.utc)
+            if utc.astimezone(zone).replace(tzinfo=None) == dt:
+                candidates.add(utc)
+        if len(candidates) != 1:
+            raise ValueError("Ambiguous or nonexistent local time")
+        return candidates.pop()
+    except (ValueError, TypeError, OverflowError, ZoneInfoNotFoundError):
+        raise LockServiceError("Returned access time could not be verified") from None
+
+
 def _schedule_matches(code, window):
     if not code["schedule_present"]:
         return False
@@ -211,8 +239,8 @@ def _schedule_matches(code, window):
         return False
     try:
         actual = (
-            _utc_datetime(schedule.get("start_datetime")),
-            _utc_datetime(schedule.get("end_datetime"))
+            _returned_schedule_utc(schedule.get("start_datetime")),
+            _returned_schedule_utc(schedule.get("end_datetime"))
         )
         return actual == window
     except LockServiceError:
@@ -227,6 +255,7 @@ def _schedule_diagnostic(code, window):
         "requested_end": window[1].isoformat() if window else None,
         "returned_schedule_present": code["schedule_present"],
         "returned_schedule_kind": type(schedule).__name__,
+        "naive_readback_timezone": PROPERTY_TIMEZONE,
         "schedule_matches": _schedule_matches(code, window),
         "disabled_flag_type": type(code["disabled"]).__name__,
         "disabled_flag": code["disabled"] if type(code["disabled"]) is bool
