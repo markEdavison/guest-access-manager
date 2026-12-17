@@ -20,6 +20,7 @@ from database import update_reservation
 from database import get_configuration_summary
 from database import get_rooms
 from database import get_doors
+from database import set_door_enabled
 
 from urllib.parse import parse_qs
 
@@ -46,7 +47,143 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             self.send_error(413, "Invalid request size")
             return
             
+        if self.path == "/set-door-enabled":
+            from http.cookies import SimpleCookie
+            from auth import verify_csrf_token
+            from urllib.request import Request, urlopen
 
+            cookies = SimpleCookie()
+
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+                session = cookies.get("gam_session")
+                token = session.value if session else None
+            except Exception:
+                token = None
+
+            user = get_session_user(token)
+
+            if not user or user.get("role") != "admin":
+                self.send_error(403, "Administrator access required")
+                return
+
+            csrf_cookie = cookies.get("gam_csrf")
+            expected_token = csrf_cookie.value if csrf_cookie else None
+
+            try:
+                body = self.rfile.read(content_length)
+
+                form = parse_qs(
+                    body.decode("utf-8"),
+                    keep_blank_values=True,
+                    max_num_fields=10
+                )
+
+                submitted_tokens = form.get("csrf_token", [])
+
+            except (UnicodeDecodeError, ValueError):
+                self.send_error(400, "Invalid lock request")
+                return
+
+            if (
+                not expected_token
+                or len(submitted_tokens) != 1
+                or not verify_csrf_token(
+                    submitted_tokens[0], expected_token
+                )
+            ):
+                self.send_error(403, "Invalid security token")
+                return
+
+            door_ids = form.get("door_id", [])
+            enabled_values = form.get("enabled", [])
+
+            if (
+                len(door_ids) != 1
+                or len(enabled_values) != 1
+                or enabled_values[0] not in ("0", "1")
+            ):
+                self.send_error(400, "Invalid lock settings")
+                return
+
+            door_id = door_ids[0]
+            enabled = enabled_values[0] == "1"
+
+            try:
+                door = next(
+                    (
+                        item for item in get_doors()
+                        if item["door_id"] == door_id
+                    ),
+                    None
+                )
+
+                if door is None:
+                    self.send_error(404, "Lock not found")
+                    return
+
+                if enabled:
+                    supervisor_token = os.environ.get(
+                        "SUPERVISOR_TOKEN", ""
+                    )
+
+                    request = Request(
+                        "http://supervisor/core/api/states/"
+                        + door["entity_id"],
+                        headers={
+                            "Authorization":
+                                f"Bearer {supervisor_token}"
+                        }
+                    )
+
+                    try:
+                        with urlopen(request, timeout=10) as response:
+                            entity = json.load(response)
+
+                        if (
+                            entity.get("entity_id") != door["entity_id"]
+                            or entity.get("state") not in (
+                                "locked", "unlocked"
+                            )
+                        ):
+                            self.send_error(
+                                409, "Lock is not available"
+                            )
+                            return
+
+                    except Exception:
+                        self.send_error(
+                            409, "Unable to verify lock availability"
+                        )
+                        return
+
+                set_door_enabled(door_id, enabled)
+
+                data = json.dumps({
+                    "success": True,
+                    "door_id": door_id,
+                    "enabled": enabled
+                }).encode("utf-8")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            except ValueError as error:
+                self.send_error(409, str(error))
+
+            except Exception as error:
+                print(
+                    "Lock configuration failed:",
+                    type(error).__name__,
+                    flush=True
+                )
+                self.send_error(500, "Unable to update lock")
+
+            return
         if self.path == "/cancel-reservation":
             from http.cookies import SimpleCookie
             from auth import verify_csrf_token
@@ -721,22 +858,39 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 entities = {
                     entity["entity_id"]: entity
                     for entity in states
-                    if entity.get("entity_id", "").startswith("lock.")
+                    if entity.get("entity_id")
                 }
-
                 locks = []
 
                 for door in doors:
                     entity = entities.get(door["entity_id"])
                     attributes = entity.get("attributes", {}) if entity else {}
+                    battery = attributes.get("battery_level")
 
+                    battery_entity_id = (
+                        door["entity_id"].replace("lock.", "sensor.", 1)
+                        + "_battery"
+                    )
+
+                    battery_entity = entities.get(battery_entity_id)
+
+                    if battery_entity:
+                        try:
+                            value = float(battery_entity.get("state"))
+
+                            if 0 <= value <= 100:
+                                battery = round(value)
+
+                        except (TypeError, ValueError):
+                            pass
+                            
                     locks.append({
                         "door_id": door["door_id"],
                         "entity_id": door["entity_id"],
                         "detected": entity is not None,
                         "state": entity.get("state", "unknown")
                             if entity else "not_detected",
-                        "battery": attributes.get("battery_level")
+                        "battery": battery
                     })
 
                 data = json.dumps({
@@ -800,14 +954,17 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             except Exception:
                 token = None
 
-            if get_session_user(token) is None:
+            user = get_session_user(token)
+
+            if user is None:
                 self.send_error(403, "Staff login required")
                 return
 
             try:
                 doors = get_doors()
                 body = json.dumps({
-                    "doors": doors
+                    "doors": doors,
+                    "can_manage": user.get("role") == "admin"
                 }).encode("utf-8")
             except Exception:
                 self.send_error(500, "Unable to retrieve doors")
@@ -1624,6 +1781,59 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
 .live-unknown {
     color: #94a3b8;
 }
+#property-locks {
+    grid-template-columns:
+        repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+}
+
+#lock-summary {
+    grid-template-columns:
+        repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+}
+
+.lock-suite-card {
+    box-sizing: border-box;
+}
+
+.lock-row > div:first-child {
+    min-width: 0;
+    flex: 1;
+}
+
+.lock-controls {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.lock-toggle {
+    font-size: 12px;
+    padding: 5px 10px;
+    margin: 0;
+    min-width: 70px;
+    border-radius: 5px;
+}
+
+.lock-toggle:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+
+.battery-good {
+    color: #15803d;
+}
+
+.battery-low {
+    color: #b45309;
+}
+
+.battery-critical {
+    color: #dc2626;
+    font-weight: 700;
+}
+
 </style>
         </head>
         <body>
@@ -2599,10 +2809,83 @@ fetch("a101-status")
                         ? "Enabled"
                         : "Disabled";
 
+                    const controls = document.createElement("div");
+                    controls.className = "lock-controls";
+                    controls.appendChild(status);
+
+                    if (data.can_manage) {
+                        const button = document.createElement("button");
+
+                        button.type = "button";
+                        button.id = "toggle-" + door.door_id;
+                        button.className = "lock-toggle";
+                        button.dataset.enabled = enabled ? "1" : "0";
+
+                        button.textContent = enabled
+                            ? "Disable"
+                            : "Enable";
+
+                        button.disabled = !enabled;
+
+                        button.addEventListener("click", async () => {
+                            const newEnabled =
+                                button.dataset.enabled !== "1";
+
+                            const action = newEnabled
+                                ? "Enable"
+                                : "Disable";
+
+                            if (!confirm(
+                                action + " " + door.entity_id + "?"
+                            )) return;
+
+                            button.disabled = true;
+
+                            try {
+                                const response = await fetch(
+                                    "set-door-enabled",
+                                    {
+                                        method: "POST",
+                                        headers: {
+                                            "Content-Type":
+                                                "application/x-www-form-urlencoded"
+                                        },
+                                        body: new URLSearchParams({
+                                            door_id: door.door_id,
+                                            enabled: newEnabled ? "1" : "0",
+                                            csrf_token: "{{CSRF_TOKEN}}"
+                                        })
+                                    }
+                                );
+
+                                if (!response.ok) {
+                                    throw new Error(
+                                        "Unable to update lock. HTTP "
+                                        + response.status
+                                    );
+                                }
+
+                                const result = await response.json();
+
+                                if (!result.success) {
+                                    throw new Error("Lock update failed");
+                                }
+
+                                location.reload();
+
+                            } catch (error) {
+                                alert(error.message);
+                                button.disabled = false;
+                            }
+                        });
+
+                        controls.appendChild(button);
+                    }
+
                     row.appendChild(info);
-                    row.appendChild(status);
+                    row.appendChild(controls);
                     card.appendChild(row);
-                });
+                    });
 
                 container.appendChild(card);
             });
@@ -2665,16 +2948,42 @@ fetch("a101-status")
                 };
 
                 let label = labels[lock.state] || lock.state;
+                element.textContent = label;
+                element.className = "lock-live-status live-" + lock.state;
 
                 if (
                     lock.battery !== null &&
-                    lock.battery !== undefined
+                    lock.battery !== undefined &&
+                    Number.isFinite(Number(lock.battery)) &&
+                    Number(lock.battery) >= 0 &&
+                    Number(lock.battery) <= 100
                 ) {
-                    label += " | Battery: " + lock.battery + "%";
+                    const battery = document.createElement("span");
+                    const level = Number(lock.battery);
+
+                    battery.textContent = " | Battery: " + level + "%";
+
+                    battery.className = level <= 15
+                        ? "battery-critical"
+                        : level <= 30
+                            ? "battery-low"
+                            : "battery-good";
+
+                    element.appendChild(battery);
                 }
 
-                element.textContent = label;
-                element.className = "lock-live-status live-" + lock.state;
+                const button = document.getElementById(
+                    "toggle-" + lock.door_id
+                );
+
+                if (button) {
+                    const enabled = button.dataset.enabled === "1";
+
+                    button.disabled = !enabled && (
+                        !lock.detected ||
+                        !["locked", "unlocked"].includes(lock.state)
+                    );
+                }
             });
 
             document.getElementById("detected-lock-count")
@@ -2684,6 +2993,11 @@ fetch("a101-status")
                 .textContent = connected;
 
         } catch (error) {
+            document.querySelectorAll(".lock-toggle")
+                .forEach(button => {
+                    button.disabled =
+                        button.dataset.enabled !== "1";
+                });
             document.querySelectorAll(".lock-live-status")
                 .forEach(element => {
                     element.textContent = "Status unavailable";
