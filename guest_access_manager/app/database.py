@@ -899,3 +899,390 @@ def get_management_codes():
     finally:
         connection.close()
         
+def validate_management_code(
+    code_name,
+    pin,
+    allowed_days,
+    all_day,
+    start_time,
+    end_time,
+    effective_date,
+    expiration_date,
+    selected_doors
+):
+    import re
+    from datetime import date, time
+
+    code_name = code_name.strip()
+    pin = pin.strip()
+
+    if not code_name or len(code_name) > 100:
+        raise ValueError("Enter a valid code name")
+
+    if not re.fullmatch(r"[0-9]{4}", pin):
+        raise ValueError("PIN must contain exactly four digits")
+
+    allowed_days = sorted(set(allowed_days))
+
+    if not allowed_days or any(
+        day not in ("1", "2", "3", "4", "5", "6", "7")
+        for day in allowed_days
+    ):
+        raise ValueError("Select at least one valid weekday")
+
+    selected_doors = sorted(set(selected_doors))
+
+    if not selected_doors or len(selected_doors) > 48:
+        raise ValueError("Select at least one valid door")
+
+    try:
+        effective = date.fromisoformat(effective_date)
+
+        expiration = (
+            date.fromisoformat(expiration_date)
+            if expiration_date else None
+        )
+    except ValueError:
+        raise ValueError("Invalid effective or expiration date")
+
+    if expiration and expiration < effective:
+        raise ValueError(
+            "Expiration date cannot precede effective date"
+        )
+
+    if all_day:
+        start_time = None
+        end_time = None
+    else:
+        try:
+            if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", start_time or ""):
+                raise ValueError
+
+            if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", end_time or ""):
+                raise ValueError
+
+            start = time.fromisoformat(start_time)
+            end = time.fromisoformat(end_time)
+
+        except ValueError:
+            raise ValueError("Enter valid daily access hours")
+
+        if end <= start:
+            raise ValueError(
+                "End time must be later than start time"
+            )
+
+    return {
+        "code_name": code_name,
+        "pin": pin,
+        "allowed_days": ",".join(allowed_days),
+        "all_day": int(all_day),
+        "start_time": start_time,
+        "end_time": end_time,
+        "effective_date": effective.isoformat(),
+        "expiration_date": (
+            expiration.isoformat() if expiration else None
+        ),
+        "selected_doors": selected_doors
+    }
+
+def check_management_code_conflicts(
+    connection,
+    pin,
+    selected_doors,
+    exclude_id=None
+):
+    placeholders = ",".join(
+        "?" for door in selected_doors
+    )
+
+    valid_doors = connection.execute(
+        f"""
+        SELECT door_id
+        FROM doors
+        WHERE door_id IN ({placeholders})
+        """,
+        selected_doors
+    ).fetchall()
+
+    if len(valid_doors) != len(selected_doors):
+        raise ValueError("One or more selected doors are invalid")
+
+    existing_code = connection.execute("""
+        SELECT id
+        FROM management_codes
+        WHERE pin = ?
+        AND status != 'Revoked'
+        AND (? IS NULL OR id != ?)
+        LIMIT 1
+    """, (pin, exclude_id, exclude_id)).fetchone()
+
+    if existing_code:
+        raise ValueError(
+            "PIN is already assigned to another management code"
+        )
+
+    existing_guest = connection.execute("""
+        SELECT id
+        FROM reservations
+        WHERE pin = ?
+        AND status NOT IN ('Cancelled', 'Completed')
+        LIMIT 1
+    """, (pin,)).fetchone()
+
+    if existing_guest:
+        raise ValueError(
+            "PIN is already assigned to a guest reservation"
+        )
+
+def save_management_code(
+    code_name,
+    pin,
+    allowed_days,
+    all_day,
+    start_time,
+    end_time,
+    effective_date,
+    expiration_date,
+    selected_doors
+):
+    data = validate_management_code(
+        code_name,
+        pin,
+        allowed_days,
+        all_day,
+        start_time,
+        end_time,
+        effective_date,
+        expiration_date,
+        selected_doors
+    )
+
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        check_management_code_conflicts(
+            connection,
+            data["pin"],
+            data["selected_doors"]
+        )
+
+        cursor = connection.execute("""
+            INSERT INTO management_codes (
+                code_name,
+                pin,
+                allowed_days,
+                all_day,
+                start_time,
+                end_time,
+                effective_date,
+                expiration_date,
+                enabled,
+                status
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'Pending')
+        """, (
+            data["code_name"],
+            data["pin"],
+            data["allowed_days"],
+            data["all_day"],
+            data["start_time"],
+            data["end_time"],
+            data["effective_date"],
+            data["expiration_date"]
+        ))
+
+        code_id = cursor.lastrowid
+
+        connection.executemany("""
+            INSERT INTO management_code_doors (
+                management_code_id,
+                door_id
+            )
+            VALUES (?, ?)
+        """, [
+            (code_id, door_id)
+            for door_id in data["selected_doors"]
+        ])
+
+        connection.commit()
+
+        return code_id
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+def update_management_code(
+    code_id,
+    code_name,
+    pin,
+    allowed_days,
+    all_day,
+    start_time,
+    end_time,
+    effective_date,
+    expiration_date,
+    selected_doors
+):
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        existing = connection.execute("""
+            SELECT id, pin, enabled, status
+            FROM management_codes
+            WHERE id = ?
+        """, (code_id,)).fetchone()
+
+        if not existing:
+            raise ValueError("Management code not found")
+
+        if existing["status"] != "Pending" or existing["enabled"]:
+            raise ValueError("Management code cannot be edited")
+
+        programmed = connection.execute("""
+            SELECT 1
+            FROM management_code_doors
+            WHERE management_code_id = ?
+            AND programming_status != 'Pending'
+            LIMIT 1
+        """, (code_id,)).fetchone()
+
+        if programmed:
+            raise ValueError(
+                "Cannot edit a programmed management code"
+            )
+
+        if not pin.strip():
+            pin = existing["pin"]
+
+        data = validate_management_code(
+            code_name,
+            pin,
+            allowed_days,
+            all_day,
+            start_time,
+            end_time,
+            effective_date,
+            expiration_date,
+            selected_doors
+        )
+
+        check_management_code_conflicts(
+            connection,
+            data["pin"],
+            data["selected_doors"],
+            exclude_id=code_id
+        )
+
+        connection.execute("""
+            UPDATE management_codes
+            SET code_name = ?,
+                pin = ?,
+                allowed_days = ?,
+                all_day = ?,
+                start_time = ?,
+                end_time = ?,
+                effective_date = ?,
+                expiration_date = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (
+            data["code_name"],
+            data["pin"],
+            data["allowed_days"],
+            data["all_day"],
+            data["start_time"],
+            data["end_time"],
+            data["effective_date"],
+            data["expiration_date"],
+            code_id
+        ))
+
+        connection.execute("""
+            DELETE FROM management_code_doors
+            WHERE management_code_id = ?
+        """, (code_id,))
+
+        connection.executemany("""
+            INSERT INTO management_code_doors (
+                management_code_id,
+                door_id
+            )
+            VALUES (?, ?)
+        """, [
+            (code_id, door_id)
+            for door_id in data["selected_doors"]
+        ])
+
+        connection.commit()
+
+        return True
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
+def revoke_management_code(code_id):
+    connection = get_connection()
+
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+
+        existing = connection.execute("""
+            SELECT id, enabled, status
+            FROM management_codes
+            WHERE id = ?
+        """, (code_id,)).fetchone()
+
+        if not existing:
+            raise ValueError("Management code not found")
+
+        if existing["status"] != "Pending" or existing["enabled"]:
+            raise ValueError(
+                "Management code cannot be revoked here"
+            )
+
+        programmed = connection.execute("""
+            SELECT 1
+            FROM management_code_doors
+            WHERE management_code_id = ?
+            AND programming_status != 'Pending'
+            LIMIT 1
+        """, (code_id,)).fetchone()
+
+        if programmed:
+            raise ValueError(
+                "Physical lock access must be removed first"
+            )
+
+        connection.execute("""
+            UPDATE management_codes
+            SET enabled = 0,
+                status = 'Revoked',
+                pin = '',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+        """, (code_id,))
+
+        connection.commit()
+
+        return True
+
+    except Exception:
+        connection.rollback()
+        raise
+
+    finally:
+        connection.close()
+
