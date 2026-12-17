@@ -21,6 +21,7 @@ from database import get_configuration_summary
 from database import get_rooms
 from database import get_doors
 from database import set_door_enabled
+from database import get_management_codes
 
 from urllib.parse import parse_qs
 
@@ -941,7 +942,49 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 print("A101 status check failed:", type(error).__name__, flush=True)
                 self.send_error(502, "Unable to read A101 status")
             return
-        if self.path == "/doors":
+        if self.path == "/management-codes":
+            from http.cookies import SimpleCookie
+            from sessions import get_session_user
+
+            cookies = SimpleCookie()
+
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+                session = cookies.get("gam_session")
+                token = session.value if session else None
+            except Exception:
+                token = None
+
+            user = get_session_user(token)
+
+            if not user or user.get("role") != "admin":
+                self.send_error(403, "Administrator access required")
+                return
+
+            try:
+                codes = get_management_codes()
+
+                body = json.dumps({
+                    "codes": codes
+                }).encode("utf-8")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+            except Exception as error:
+                print(
+                    "Management codes error:",
+                    type(error).__name__,
+                    flush=True
+                )
+                self.send_error(500, "Unable to retrieve management codes")
+
+            return
+            if self.path == "/doors":
             from http.cookies import SimpleCookie
             from sessions import get_session_user
 
@@ -1833,6 +1876,101 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     color: #dc2626;
     font-weight: 700;
 }
+.management-pin-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.management-pin-row input {
+    flex: 1;
+    min-width: 100px;
+    width: auto;
+}
+
+.management-pin-row button {
+    margin: 0;
+}
+
+.management-building-options {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 24px;
+    margin: 16px 0;
+    font-weight: 600;
+}
+
+#management-door-list {
+    display: grid;
+    grid-template-columns:
+        repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+    gap: 16px;
+}
+
+.management-suite {
+    border: 1px solid #dbe1e8;
+    border-radius: 8px;
+    padding: 12px;
+    min-width: 0;
+    background: white;
+}
+
+.management-suite legend {
+    font-weight: 600;
+    color: #1e3a5f;
+}
+
+.management-suite-select {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 12px;
+}
+
+.management-door-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.management-door-option,
+.management-days label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 10px;
+    border: 1px solid #dbe1e8;
+    border-radius: 6px;
+    cursor: pointer;
+    background: white;
+}
+
+.management-door-option:has(input:checked),
+.management-days label:has(input:checked) {
+    background: #e0efff;
+    border-color: #2563eb;
+}
+
+.management-door-option input {
+    flex-shrink: 0;
+}
+
+.management-days {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 12px 0;
+}
+
+.management-notice {
+    color: #64748b;
+    font-size: 13px;
+}
+
+#management-admin-content[hidden],
+#management-access-message[hidden] {
+    display: none;
+}
 
 </style>
         </head>
@@ -1873,6 +2011,9 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 </button>
                 <button type="button" data-page="locks">
                     Lock Management
+                </button>
+                <button type="button" data-page="management-codes">
+                    Management Codes
                 </button>
                 <button type="button" data-page="administration">
                     Administration
@@ -2615,7 +2756,218 @@ fetch("a101-status")
 
                 <p>Guest access scheduling is under development.</p>
             </section>
+            <section id="page-management-codes" class="page-section">
+                <h2>Management Codes</h2>
 
+                <p>Create and manage access for housekeeping,
+                    maintenance and other authorized personnel.</p>
+
+                <div id="management-admin-content" hidden>
+
+                    <h3 id="management-heading">New Management Code</h3>
+
+                    <form id="management-form">
+
+                        <div class="reservation-grid">
+
+                            <div class="form-field">
+                                <label>Code Name / Description</label>
+                                <input type="text"
+                                    name="code_name"
+                                    placeholder="Housekeeping"
+                                    maxlength="100"
+                                    required>
+                            </div>
+
+                            <div class="form-field">
+                                <label>Access PIN</label>
+
+                                <div class="management-pin-row">
+                                    <input type="password"
+                                        id="management-pin"
+                                        name="pin"
+                                        inputmode="numeric"
+                                        pattern="[0-9]{4}"
+                                        maxlength="4"
+                                        autocomplete="new-password"
+                                        placeholder="4-digit PIN"
+                                        required>
+
+                                    <button type="button"
+                                        id="management-generate-pin">
+                                        Generate PIN
+                                    </button>
+
+                                    <button type="button"
+                                        id="management-show-pin">
+                                        Show
+                                    </button>
+                                </div>
+                            </div>
+
+                        </div>
+
+                        <h3>Door Assignment</h3>
+
+                        <p>Select the doors this code will access.</p>
+
+                        <div class="management-building-options">
+
+                            <label>
+                                <input type="checkbox"
+                                    id="management-all-doors">
+                                Entire Property
+                            </label>
+
+                            <label>
+                                <input type="checkbox"
+                                    id="management-building-a">
+                                Building A
+                            </label>
+
+                            <label>
+                                <input type="checkbox"
+                                    id="management-building-b">
+                                Building B
+                            </label>
+
+                        </div>
+
+                        <div id="management-door-list">
+                            Loading configured doors...
+                        </div>
+
+                        <p>
+                            Doors selected:
+                            <strong id="management-door-count">0</strong>
+                            of 48
+                        </p>
+
+                        <button type="button"
+                            id="management-clear-doors"
+                            class="secondary-button">
+                            Clear Door Selection
+                        </button>
+
+                        <h3>Access Schedule</h3>
+
+                        <label>Allowed Days</label>
+
+                        <div class="management-days">
+
+                            <label><input type="checkbox"
+                                name="allowed_days" value="1" checked> Mon</label>
+
+                            <label><input type="checkbox"
+                                name="allowed_days" value="2" checked> Tue</label>
+
+                            <label><input type="checkbox"
+                                name="allowed_days" value="3" checked> Wed</label>
+
+                            <label><input type="checkbox"
+                                name="allowed_days" value="4" checked> Thu</label>
+
+                            <label><input type="checkbox"
+                                name="allowed_days" value="5" checked> Fri</label>
+
+                            <label><input type="checkbox"
+                                name="allowed_days" value="6" checked> Sat</label>
+
+                            <label><input type="checkbox"
+                                name="allowed_days" value="7" checked> Sun</label>
+
+                        </div>
+
+                        <p>
+                            <label>
+                                <input type="checkbox"
+                                    id="management-all-day"
+                                    name="all_day" checked>
+                                24-hour access
+                            </label>
+                        </p>
+
+                        <div class="reservation-grid">
+
+                            <div class="form-field">
+                                <label>Daily Start Time</label>
+                                <input type="time"
+                                    id="management-start-time"
+                                    name="start_time"
+                                    value="08:00" disabled>
+                            </div>
+
+                            <div class="form-field">
+                                <label>Daily End Time</label>
+                                <input type="time"
+                                    id="management-end-time"
+                                    name="end_time"
+                                    value="17:00" disabled>
+                            </div>
+
+                            <div class="form-field">
+                                <label>Effective Date</label>
+                                <input type="date"
+                                    id="management-effective-date"
+                                    name="effective_date" required>
+                            </div>
+
+                            <div class="form-field">
+                                <label>Expiration Date</label>
+                                <input type="date"
+                                    id="management-expiration-date"
+                                    name="expiration_date" disabled>
+                            </div>
+
+                        </div>
+
+                        <p>
+                            <label>
+                                <input type="checkbox"
+                                    id="management-no-expiration" checked>
+                                No expiration date
+                            </label>
+                        </p>
+
+                        <p>
+                            <label>
+                                <input type="checkbox"
+                                    name="enabled">
+                                Enabled
+                            </label>
+                        </p>
+
+                        <button type="submit" disabled>
+                            Save Management Code
+                        </button>
+
+                        <button type="button"
+                            id="management-reset"
+                            class="secondary-button">
+                            Clear Form
+                        </button>
+
+                        <p class="management-notice">
+                            Configuration preview only.
+                            Saving and automatic lock programming
+                            are not yet available.
+                        </p>
+
+                    </form>
+
+                    <h3>Saved Management Codes</h3>
+
+                    <div id="saved-management-codes">
+                        Loading management codes...
+                    </div>
+
+                </div>
+
+                <p id="management-access-message">
+                    Checking administrator access...
+                </p>
+
+            </section>
             <section id="page-administration" class="page-section">
                 <h2>Administration</h2>
 
@@ -3014,7 +3366,365 @@ fetch("a101-status")
         }
     }
 </script>
+<script>
+    function updateManagementSelection() {
+        const boxes = [
+            ...document.querySelectorAll(".management-door-checkbox")
+        ];
 
+        const selected = boxes.filter(box => box.checked).length;
+
+        document.getElementById("management-door-count")
+            .textContent = selected;
+
+        function updateGroup(control, members) {
+            const count = members.filter(box => box.checked).length;
+
+            control.checked =
+                members.length > 0 && count === members.length;
+
+            control.indeterminate =
+                count > 0 && count < members.length;
+        }
+
+        updateGroup(
+            document.getElementById("management-all-doors"),
+            boxes
+        );
+
+        ["A", "B"].forEach(building => {
+            updateGroup(
+                document.getElementById(
+                    "management-building-" + building.toLowerCase()
+                ),
+                boxes.filter(box => box.dataset.building === building)
+            );
+        });
+
+        document.querySelectorAll(".management-suite")
+            .forEach(suite => {
+                updateGroup(
+                    suite.querySelector(".management-suite-checkbox"),
+                    [...suite.querySelectorAll(".management-door-checkbox")]
+                );
+            });
+    }
+
+    function renderManagementDoors(doors) {
+        const container = document.getElementById(
+            "management-door-list"
+        );
+
+        container.replaceChildren();
+
+        const suites = new Map();
+
+        doors.forEach(door => {
+            if (!suites.has(door.suite_id)) {
+                suites.set(door.suite_id, []);
+            }
+
+            suites.get(door.suite_id).push(door);
+        });
+
+        suites.forEach((suiteDoors, suiteId) => {
+            const group = document.createElement("fieldset");
+            group.className = "management-suite";
+
+            const legend = document.createElement("legend");
+            legend.textContent = "Suite " + suiteId;
+            group.appendChild(legend);
+
+            const suiteLabel = document.createElement("label");
+            suiteLabel.className = "management-suite-select";
+
+            const suiteCheckbox = document.createElement("input");
+            suiteCheckbox.type = "checkbox";
+            suiteCheckbox.className = "management-suite-checkbox";
+
+            suiteCheckbox.addEventListener("change", () => {
+                group.querySelectorAll(".management-door-checkbox")
+                    .forEach(box => {
+                        box.checked = suiteCheckbox.checked;
+                    });
+
+                updateManagementSelection();
+            });
+
+            suiteLabel.appendChild(suiteCheckbox);
+            suiteLabel.appendChild(
+                document.createTextNode(" Entire Suite")
+            );
+
+            group.appendChild(suiteLabel);
+
+            const grid = document.createElement("div");
+            grid.className = "management-door-grid";
+
+            suiteDoors.forEach(door => {
+                const label = document.createElement("label");
+                label.className = "management-door-option";
+
+                const box = document.createElement("input");
+                box.type = "checkbox";
+                box.name = "doors";
+                box.value = door.door_id;
+                box.dataset.building = door.building;
+                box.className = "management-door-checkbox";
+
+                box.addEventListener(
+                    "change",
+                    updateManagementSelection
+                );
+
+                label.appendChild(box);
+
+                label.appendChild(document.createTextNode(
+                    door.door_type === "common"
+                        ? "Main Entrance"
+                        : "Room " + door.door_name
+                ));
+
+                grid.appendChild(label);
+            });
+
+            group.appendChild(grid);
+            container.appendChild(group);
+        });
+
+        updateManagementSelection();
+    }
+
+    document.getElementById("management-all-doors")
+        .addEventListener("change", function() {
+            document.querySelectorAll(".management-door-checkbox")
+                .forEach(box => {
+                    box.checked = this.checked;
+                });
+
+            updateManagementSelection();
+        });
+
+    ["A", "B"].forEach(building => {
+        document.getElementById(
+            "management-building-" + building.toLowerCase()
+        ).addEventListener("change", function() {
+            document.querySelectorAll(".management-door-checkbox")
+                .forEach(box => {
+                    if (box.dataset.building === building) {
+                        box.checked = this.checked;
+                    }
+                });
+
+            updateManagementSelection();
+        });
+    });
+
+    document.getElementById("management-clear-doors")
+        .addEventListener("click", () => {
+            document.querySelectorAll(".management-door-checkbox")
+                .forEach(box => {
+                    box.checked = false;
+                });
+
+            updateManagementSelection();
+        });
+
+    function updateManagementSchedule() {
+        const allDay = document.getElementById(
+            "management-all-day"
+        ).checked;
+
+        document.getElementById("management-start-time")
+            .disabled = allDay;
+
+        document.getElementById("management-end-time")
+            .disabled = allDay;
+
+        document.getElementById("management-expiration-date")
+            .disabled = document.getElementById(
+                "management-no-expiration"
+            ).checked;
+    }
+
+    document.getElementById("management-all-day")
+        .addEventListener("change", updateManagementSchedule);
+
+    document.getElementById("management-no-expiration")
+        .addEventListener("change", updateManagementSchedule);
+
+    function setManagementDefaultDate() {
+        const today = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "America/Chicago",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit"
+        }).formatToParts(new Date());
+
+        const parts = Object.fromEntries(
+            today.map(part => [part.type, part.value])
+        );
+
+        document.getElementById("management-effective-date")
+            .value = parts.year + "-" + parts.month + "-" + parts.day;
+    }
+
+    document.getElementById("management-generate-pin")
+        .addEventListener("click", () => {
+            if (!window.crypto || !window.crypto.getRandomValues) {
+                alert("Secure PIN generation is unavailable.");
+                return;
+            }
+
+            const random = new Uint32Array(1);
+
+            do {
+                window.crypto.getRandomValues(random);
+            } while (random[0] >= 4294960000);
+
+            document.getElementById("management-pin").value =
+                String(random[0] % 10000).padStart(4, "0");
+        });
+
+    document.getElementById("management-show-pin")
+        .addEventListener("click", function() {
+            const pin = document.getElementById("management-pin");
+
+            pin.type = pin.type === "password" ? "text" : "password";
+
+            this.textContent = pin.type === "password"
+                ? "Show"
+                : "Hide";
+        });
+
+    document.getElementById("management-reset")
+        .addEventListener("click", () => {
+            document.getElementById("management-form").reset();
+
+            document.getElementById("management-pin")
+                .type = "password";
+
+            document.getElementById("management-show-pin")
+                .textContent = "Show";
+
+            setManagementDefaultDate();
+            updateManagementSchedule();
+            updateManagementSelection();
+        });
+
+    document.getElementById("management-form")
+        .addEventListener("submit", event => {
+            event.preventDefault();
+        });
+
+    async function loadManagementCodes() {
+        const content = document.getElementById(
+            "management-admin-content"
+        );
+
+        const message = document.getElementById(
+            "management-access-message"
+        );
+
+        try {
+            const doorResponse = await fetch("doors", {
+                cache: "no-store"
+            });
+
+            if (!doorResponse.ok) {
+                throw new Error("Unable to retrieve doors");
+            }
+
+            const doorData = await doorResponse.json();
+
+            if (!doorData.can_manage) {
+                message.textContent = "Administrator access required.";
+                return;
+            }
+
+            const response = await fetch("management-codes", {
+                cache: "no-store"
+            });
+
+            if (!response.ok) {
+                throw new Error("Unable to retrieve management codes");
+            }
+
+            const data = await response.json();
+
+            renderManagementDoors(doorData.doors);
+
+            const container = document.getElementById(
+                "saved-management-codes"
+            );
+
+            container.replaceChildren();
+
+            if (!data.codes.length) {
+                container.textContent = "No management codes saved.";
+            } else {
+                const table = document.createElement("table");
+                const header = table.insertRow();
+
+                [
+                    "Code Name",
+                    "Doors",
+                    "Allowed Days",
+                    "Access Hours",
+                    "Effective Date",
+                    "Expiration",
+                    "Status"
+                ].forEach(label => {
+                    const th = document.createElement("th");
+                    th.textContent = label;
+                    header.appendChild(th);
+                });
+
+                const dayNames = {
+                    "1": "Mon", "2": "Tue", "3": "Wed",
+                    "4": "Thu", "5": "Fri", "6": "Sat",
+                    "7": "Sun"
+                };
+
+                data.codes.forEach(code => {
+                    const row = table.insertRow();
+
+                    const days = code.allowed_days.split(",")
+                        .map(day => dayNames[day] || day)
+                        .join(", ");
+
+                    [
+                        code.code_name,
+                        code.door_count,
+                        days,
+                        code.all_day
+                            ? "24 Hours"
+                            : code.start_time + " - " + code.end_time,
+                        code.effective_date,
+                        code.expiration_date || "No Expiration",
+                        code.status
+                    ].forEach(value => {
+                        row.insertCell().textContent = value ?? "";
+                    });
+                });
+
+                container.appendChild(table);
+            }
+
+            content.hidden = false;
+            message.hidden = true;
+
+        } catch (error) {
+            content.hidden = true;
+            message.hidden = false;
+            message.textContent = "Unable to load management codes.";
+        }
+    }
+
+    setManagementDefaultDate();
+    updateManagementSchedule();
+    loadManagementCodes();
+</script>
         </body>
         </html>
         """
