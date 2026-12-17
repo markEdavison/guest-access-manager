@@ -2,6 +2,16 @@
 import os
 import sqlite3
 
+from pin_security import (
+    initialize_pin_security,
+    encrypt_pin,
+    decrypt_pin,
+    get_pin_lookup,
+    generate_pin,
+    validate_pin,
+    ENCRYPTION_KEY_PATH,
+    LOOKUP_KEY_PATH
+)
 DB_PATH = os.environ.get(
     "GUEST_ACCESS_DB",
     "/data/guest_access.db"
@@ -12,8 +22,8 @@ def get_connection():
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA secure_delete = ON")
     return connection
-
 
 def initialize_database():
     with get_connection() as connection:
@@ -294,6 +304,13 @@ def initialize_database():
             old_door = f"{suite_id}_3_out"
             new_door = f"{suite_id}_2_out"
 
+            obsolete_door = connection.execute("""
+                SELECT 1 FROM doors
+                WHERE door_id = ?
+            """, (old_door,)).fetchone()
+
+            if obsolete_door is None:
+                continue
             # Do not remove a lock that has been enabled.
             enabled = connection.execute("""
                 SELECT enabled FROM doors
@@ -387,8 +404,111 @@ def initialize_database():
                 AND enabled = 0
             """, (old_door,))
             
-from datetime import datetime
+        migrate_pin_storage(connection)
 
+
+def migrate_pin_storage(connection):
+    tables = ("reservations", "management_codes")
+
+    for table in tables:
+        columns = [
+            row[1]
+            for row in connection.execute(
+                f"PRAGMA table_info({table})"
+            )
+        ]
+
+        if "pin_lookup" not in columns:
+            connection.execute(
+                f"ALTER TABLE {table} "
+                "ADD COLUMN pin_lookup TEXT"
+            )
+
+    # Never replace missing keys when encrypted PINs exist.
+    encrypted_records = False
+
+    for table in tables:
+        existing = connection.execute(f"""
+            SELECT 1
+            FROM {table}
+            WHERE pin_lookup IS NOT NULL
+            LIMIT 1
+        """).fetchone()
+
+        if existing:
+            encrypted_records = True
+
+    if encrypted_records:
+        if (
+            not ENCRYPTION_KEY_PATH.is_file()
+            or not LOOKUP_KEY_PATH.is_file()
+        ):
+            raise RuntimeError(
+                "PIN security keys are missing. "
+                "Restore the original keys from backup."
+            )
+
+    initialize_pin_security()
+
+    for table in tables:
+        rows = connection.execute(f"""
+            SELECT id, pin, pin_lookup
+            FROM {table}
+            WHERE pin IS NOT NULL
+            AND pin != ''
+        """).fetchall()
+
+        for row in rows:
+            if row["pin_lookup"] is not None:
+                try:
+                    plaintext = decrypt_pin(row["pin"])
+
+                    expected_lookup = get_pin_lookup(
+                        plaintext
+                    )
+
+                    if expected_lookup != row["pin_lookup"]:
+                        raise ValueError("PIN lookup mismatch")
+
+                except Exception:
+                    raise RuntimeError(
+                        "Stored PIN verification failed. "
+                        "Check the PIN security keys."
+                    ) from None
+
+                continue
+
+            try:
+                plaintext = row["pin"]
+
+                encrypted = encrypt_pin(plaintext)
+                lookup = get_pin_lookup(plaintext)
+
+            except Exception:
+                raise RuntimeError(
+                    f"PIN migration failed in {table}, "
+                    f"record {row['id']}"
+                ) from None
+
+            connection.execute(f"""
+                UPDATE {table}
+                SET pin = ?,
+                    pin_lookup = ?
+                WHERE id = ?
+            """, (
+                encrypted,
+                lookup,
+                row["id"]
+            ))
+
+        connection.execute(f"""
+            CREATE INDEX IF NOT EXISTS
+                idx_{table}_pin_lookup
+            ON {table}(pin_lookup)
+        """)
+
+
+from datetime import datetime
 
 def save_reservation(
     reservation_number,
@@ -1006,16 +1126,24 @@ def check_management_code_conflicts(
     ).fetchall()
 
     if len(valid_doors) != len(selected_doors):
-        raise ValueError("One or more selected doors are invalid")
+        raise ValueError(
+            "One or more selected doors are invalid"
+        )
+
+    lookup = get_pin_lookup(pin)
 
     existing_code = connection.execute("""
         SELECT id
         FROM management_codes
-        WHERE pin = ?
+        WHERE pin_lookup = ?
         AND status != 'Revoked'
         AND (? IS NULL OR id != ?)
         LIMIT 1
-    """, (pin, exclude_id, exclude_id)).fetchone()
+    """, (
+        lookup,
+        exclude_id,
+        exclude_id
+    )).fetchone()
 
     if existing_code:
         raise ValueError(
@@ -1025,16 +1153,16 @@ def check_management_code_conflicts(
     existing_guest = connection.execute("""
         SELECT id
         FROM reservations
-        WHERE pin = ?
+        WHERE pin_lookup = ?
         AND status NOT IN ('Cancelled', 'Completed')
         LIMIT 1
-    """, (pin,)).fetchone()
+    """, (lookup,)).fetchone()
 
     if existing_guest:
         raise ValueError(
             "PIN is already assigned to a guest reservation"
         )
-
+        
 def save_management_code(
     code_name,
     pin,
@@ -1073,6 +1201,7 @@ def save_management_code(
             INSERT INTO management_codes (
                 code_name,
                 pin,
+                pin_lookup,
                 allowed_days,
                 all_day,
                 start_time,
@@ -1082,10 +1211,11 @@ def save_management_code(
                 enabled,
                 status
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'Pending')
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'Pending')
         """, (
             data["code_name"],
-            data["pin"],
+            encrypt_pin(data["pin"]),
+            get_pin_lookup(data["pin"]),
             data["allowed_days"],
             data["all_day"],
             data["start_time"],
@@ -1093,7 +1223,6 @@ def save_management_code(
             data["effective_date"],
             data["expiration_date"]
         ))
-
         code_id = cursor.lastrowid
 
         connection.executemany("""
@@ -1161,8 +1290,8 @@ def update_management_code(
             )
 
         if not pin.strip():
-            pin = existing["pin"]
-
+            pin = decrypt_pin(existing["pin"])
+            
         data = validate_management_code(
             code_name,
             pin,
@@ -1186,6 +1315,7 @@ def update_management_code(
             UPDATE management_codes
             SET code_name = ?,
                 pin = ?,
+                pin_lookup = ?,
                 allowed_days = ?,
                 all_day = ?,
                 start_time = ?,
@@ -1196,7 +1326,8 @@ def update_management_code(
             WHERE id = ?
         """, (
             data["code_name"],
-            data["pin"],
+            encrypt_pin(data["pin"]),
+            get_pin_lookup(data["pin"]),
             data["allowed_days"],
             data["all_day"],
             data["start_time"],
@@ -1205,7 +1336,7 @@ def update_management_code(
             data["expiration_date"],
             code_id
         ))
-
+        
         connection.execute("""
             DELETE FROM management_code_doors
             WHERE management_code_id = ?
@@ -1271,6 +1402,7 @@ def revoke_management_code(code_id):
             SET enabled = 0,
                 status = 'Revoked',
                 pin = '',
+                pin_lookup = NULL,
                 updated_at = CURRENT_TIMESTAMP
             WHERE id = ?
         """, (code_id,))
@@ -1285,4 +1417,63 @@ def revoke_management_code(code_id):
 
     finally:
         connection.close()
+def get_management_code_pin(code_id):
+    connection = get_connection()
 
+    try:
+        row = connection.execute("""
+            SELECT pin, pin_lookup
+            FROM management_codes
+            WHERE id = ?
+            AND status != 'Revoked'
+        """, (code_id,)).fetchone()
+
+        if not row or not row["pin"]:
+            raise ValueError(
+                "Management PIN is not available"
+            )
+
+        pin = decrypt_pin(row["pin"])
+
+        if get_pin_lookup(pin) != row["pin_lookup"]:
+            raise RuntimeError(
+                "Stored PIN verification failed"
+            )
+
+        return pin
+
+    finally:
+        connection.close()
+        
+def generate_unique_guest_pin(connection):
+    for attempt in range(10000):
+        pin = generate_pin()
+        lookup = get_pin_lookup(pin)
+
+        existing_guest = connection.execute("""
+            SELECT 1
+            FROM reservations
+            WHERE pin_lookup = ?
+            AND status NOT IN ('Cancelled', 'Completed')
+            LIMIT 1
+        """, (lookup,)).fetchone()
+
+        if existing_guest:
+            continue
+
+        existing_management = connection.execute("""
+            SELECT 1
+            FROM management_codes
+            WHERE pin_lookup = ?
+            AND status != 'Revoked'
+            LIMIT 1
+        """, (lookup,)).fetchone()
+
+        if existing_management:
+            continue
+
+        return pin
+
+    raise RuntimeError(
+        "Unable to allocate a unique guest PIN"
+    )
