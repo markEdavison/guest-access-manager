@@ -19,6 +19,7 @@ from database import cancel_reservation
 from database import update_reservation
 from database import get_configuration_summary
 from database import get_rooms
+from database import get_doors
 
 from urllib.parse import parse_qs
 
@@ -714,7 +715,39 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 print("A101 status check failed:", type(error).__name__, flush=True)
                 self.send_error(502, "Unable to read A101 status")
             return
+        if self.path == "/doors":
+            from http.cookies import SimpleCookie
+            from sessions import get_session_user
 
+            cookies = SimpleCookie()
+
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+                session = cookies.get("gam_session")
+                token = session.value if session else None
+            except Exception:
+                token = None
+
+            if get_session_user(token) is None:
+                self.send_error(403, "Staff login required")
+                return
+
+            try:
+                doors = get_doors()
+                body = json.dumps({
+                    "doors": doors
+                }).encode("utf-8")
+            except Exception:
+                self.send_error(500, "Unable to retrieve doors")
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/rooms":
             from http.cookies import SimpleCookie
             from sessions import get_session_user
@@ -1435,6 +1468,61 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
 #saved-reservations .status-active {
     color: #2563eb;
     font-weight: 600;
+}
+#property-locks {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: 16px;
+}
+
+.lock-suite-card {
+    background: white;
+    border: 1px solid #dbe1e8;
+    border-radius: 8px;
+    padding: 16px;
+    min-width: 0;
+}
+
+.lock-suite-card h3 {
+    margin: 0 0 12px;
+    color: #1e3a5f;
+}
+
+.lock-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 0;
+    border-bottom: 1px solid #e2e8f0;
+}
+
+.lock-row:last-child {
+    border-bottom: none;
+}
+
+.lock-name {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.lock-entity {
+    font-size: 12px;
+    color: #64748b;
+    margin-top: 4px;
+    overflow-wrap: anywhere;
+}
+
+.lock-enabled {
+    color: #15803d;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.lock-disabled {
+    color: #64748b;
+    font-size: 12px;
+    font-weight: 500;
 }
 </style>
         </head>
@@ -2308,6 +2396,113 @@ fetch("a101-status")
 
                 showPage("dashboard");
             </script>
+<script>
+    fetch("doors")
+        .then(response => {
+            if (!response.ok) {
+                throw new Error("Unable to load locks");
+            }
+            return response.json();
+        })
+        .then(data => {
+            const doors = data.doors || [];
+            const summary = document.getElementById("lock-summary");
+            const container = document.getElementById("property-locks");
+
+            summary.replaceChildren();
+            container.replaceChildren();
+
+            const enabledCount = doors.filter(
+                door => Number(door.enabled) === 1
+            ).length;
+
+            const stats = [
+                ["Configured Locks", doors.length],
+                ["Enabled Locks", enabledCount],
+                ["Disabled Locks", doors.length - enabledCount]
+            ];
+
+            stats.forEach(([label, value]) => {
+                const card = document.createElement("div");
+                card.className = "stat-card";
+
+                const number = document.createElement("h2");
+                number.textContent = value;
+
+                const description = document.createElement("p");
+                description.textContent = label;
+
+                card.appendChild(number);
+                card.appendChild(description);
+                summary.appendChild(card);
+            });
+
+            const suites = new Map();
+
+            doors.forEach(door => {
+                if (!suites.has(door.suite_id)) {
+                    suites.set(door.suite_id, []);
+                }
+
+                suites.get(door.suite_id).push(door);
+            });
+
+            suites.forEach((suiteDoors, suiteId) => {
+                const card = document.createElement("div");
+                card.className = "lock-suite-card";
+
+                const heading = document.createElement("h3");
+                heading.textContent = "Suite " + suiteId;
+                card.appendChild(heading);
+
+                suiteDoors.forEach(door => {
+                    const row = document.createElement("div");
+                    row.className = "lock-row";
+
+                    const info = document.createElement("div");
+
+                    const name = document.createElement("div");
+                    name.className = "lock-name";
+
+                    name.textContent = door.door_type === "common"
+                        ? "Main Entrance"
+                        : "Room " + door.door_name;
+
+                    const entity = document.createElement("div");
+                    entity.className = "lock-entity";
+                    entity.textContent = door.entity_id;
+
+                    info.appendChild(name);
+                    info.appendChild(entity);
+
+                    const status = document.createElement("span");
+
+                    const enabled = Number(door.enabled) === 1;
+
+                    status.className = enabled
+                        ? "lock-enabled"
+                        : "lock-disabled";
+
+                    status.textContent = enabled
+                        ? "Enabled"
+                        : "Disabled";
+
+                    row.appendChild(info);
+                    row.appendChild(status);
+                    card.appendChild(row);
+                });
+
+                container.appendChild(card);
+            });
+        })
+        .catch(() => {
+            document.getElementById("lock-summary").textContent =
+                "Unable to load lock summary.";
+
+            document.getElementById("property-locks").textContent =
+                "Unable to load configured locks.";
+        });
+</script>
 
         </body>
         </html>
