@@ -57,7 +57,38 @@ def initialize_database():
                     ON DELETE CASCADE
             )
         """)
-        
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS management_codes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                code_name TEXT NOT NULL,
+                pin TEXT NOT NULL,
+                allowed_days TEXT NOT NULL DEFAULT '1,2,3,4,5,6,7',
+                all_day INTEGER NOT NULL DEFAULT 1,
+                start_time TEXT,
+                end_time TEXT,
+                effective_date TEXT NOT NULL,
+                expiration_date TEXT,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'Pending',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS management_code_doors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                management_code_id INTEGER NOT NULL,
+                door_id TEXT NOT NULL,
+                programming_status TEXT NOT NULL DEFAULT 'Pending',
+                UNIQUE(management_code_id, door_id),
+                FOREIGN KEY(management_code_id)
+                    REFERENCES management_codes(id)
+                    ON DELETE CASCADE,
+                FOREIGN KEY(door_id)
+                    REFERENCES doors(door_id)
+            )
+        """)        
         connection.execute("""
             CREATE TABLE IF NOT EXISTS access_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -819,6 +850,51 @@ def set_door_enabled(door_id, enabled):
     except Exception:
         connection.rollback()
         raise
+
+    finally:
+        connection.close()
+ def get_management_codes():
+    connection = get_connection()
+
+    try:
+        rows = connection.execute("""
+            SELECT
+                id,
+                code_name,
+                allowed_days,
+                all_day,
+                start_time,
+                end_time,
+                effective_date,
+                expiration_date,
+                enabled,
+                status,
+                created_at,
+                updated_at
+            FROM management_codes
+            ORDER BY
+                CASE WHEN status = 'Revoked' THEN 1 ELSE 0 END,
+                code_name COLLATE NOCASE
+        """).fetchall()
+
+        codes = []
+
+        for row in rows:
+            code = dict(row)
+
+            doors = connection.execute("""
+                SELECT door_id, programming_status
+                FROM management_code_doors
+                WHERE management_code_id = ?
+                ORDER BY door_id
+            """, (code["id"],)).fetchall()
+
+            code["doors"] = [dict(door) for door in doors]
+            code["door_count"] = len(doors)
+
+            codes.append(code)
+
+        return codes
 
     finally:
         connection.close()
