@@ -1,6 +1,7 @@
 
 import os
 import sqlite3
+import secrets
 
 from pin_security import (
     initialize_pin_security,
@@ -405,6 +406,7 @@ def initialize_database():
             """, (old_door,))
             
         migrate_pin_storage(connection)
+        migrate_access_tracking(connection)
 
 
 def migrate_pin_storage(connection):
@@ -655,6 +657,14 @@ def cancel_reservation(reservation_id):
                 WHERE id = ?
                 AND status = 'Pending'
                 AND pin IS NULL
+                AND NOT EXISTS (
+                    SELECT 1 FROM reservation_doors AS rd
+                    WHERE rd.reservation_id = reservations.id
+                    AND (
+                        rd.programming_status != 'Pending'
+                        OR rd.schlage_code_id IS NOT NULL
+                    )
+                )
             """, (reservation_id,))
 
             return cursor.rowcount == 1
@@ -939,23 +949,42 @@ def set_door_enabled(door_id, enabled):
             active_access = connection.execute("""
                 SELECT 1
                 FROM reservation_doors AS rd
-                JOIN reservations AS r
-                    ON r.id = rd.reservation_id
+                JOIN reservations AS r ON r.id = rd.reservation_id
                 WHERE rd.door_id = ?
                 AND (
-                    rd.programming_status != 'Pending'
+                    rd.programming_status NOT IN ('Pending', 'Removed')
+                    OR (
+                        rd.programming_status != 'Removed'
+                        AND rd.schlage_code_id IS NOT NULL
+                    )
                     OR (
                         r.pin IS NOT NULL
                         AND r.status NOT IN ('Cancelled', 'Completed')
+                        AND rd.programming_status != 'Removed'
                     )
+                    OR r.status = 'Active'
+                )
+                UNION ALL
+                SELECT 1
+                FROM management_code_doors AS md
+                JOIN management_codes AS m
+                    ON m.id = md.management_code_id
+                WHERE md.door_id = ?
+                AND (
+                    md.programming_status NOT IN ('Pending', 'Removed')
+                    OR (
+                        md.programming_status != 'Removed'
+                        AND md.schlage_code_id IS NOT NULL
+                    )
+                    OR m.enabled = 1
+                    OR m.status = 'Active'
                 )
                 LIMIT 1
-            """, (door_id,)).fetchone()
+            """, (door_id, door_id)).fetchone()
 
             if active_access:
                 raise ValueError(
-                    "Cannot disable a lock with programmed "
-                    "or potentially active guest access"
+                    "Cannot disable a lock with active or unresolved access"
                 )
 
         connection.execute("""
@@ -1154,7 +1183,20 @@ def check_management_code_conflicts(
         SELECT id
         FROM reservations
         WHERE pin_lookup = ?
-        AND status NOT IN ('Cancelled', 'Completed')
+        AND (
+            status NOT IN ('Cancelled', 'Completed')
+            OR EXISTS (
+                SELECT 1 FROM reservation_doors AS rd
+                WHERE rd.reservation_id = reservations.id
+                AND (
+                    rd.programming_status NOT IN ('Pending', 'Removed')
+                    OR (
+                        rd.programming_status = 'Pending'
+                        AND rd.schlage_code_id IS NOT NULL
+                    )
+                )
+            )
+        )
         LIMIT 1
     """, (lookup,)).fetchone()
 
@@ -1454,7 +1496,20 @@ def generate_unique_guest_pin(connection):
             SELECT 1
             FROM reservations
             WHERE pin_lookup = ?
-            AND status NOT IN ('Cancelled', 'Completed')
+            AND (
+                status NOT IN ('Cancelled', 'Completed')
+                OR EXISTS (
+                    SELECT 1 FROM reservation_doors AS rd
+                    WHERE rd.reservation_id = reservations.id
+                    AND (
+                        rd.programming_status NOT IN ('Pending', 'Removed')
+                        OR (
+                            rd.programming_status = 'Pending'
+                            AND rd.schlage_code_id IS NOT NULL
+                        )
+                    )
+                )
+            )
             LIMIT 1
         """, (lookup,)).fetchone()
 
@@ -1477,3 +1532,316 @@ def generate_unique_guest_pin(connection):
     raise RuntimeError(
         "Unable to allocate a unique guest PIN"
     )
+
+# Persistent lock-operation tracking. These helpers are internal to the
+# application. They never contact Home Assistant or send access codes.
+_ACCESS_TABLES = {
+    "guest": ("reservations", "reservation_doors", "reservation_id"),
+    "management": (
+        "management_codes",
+        "management_code_doors",
+        "management_code_id"
+    ),
+}
+
+
+def _access_tables(kind):
+    try:
+        return _ACCESS_TABLES[kind]
+    except (KeyError, TypeError):
+        raise ValueError("Invalid access type") from None
+
+
+def migrate_access_tracking(connection):
+    """Upgrade existing databases without discarding reservations or codes."""
+    columns_to_add = {
+        "schlage_code_id": "TEXT",
+        "programmed_at": "TEXT",
+        "removed_at": "TEXT",
+        "last_attempt_at": "TEXT",
+        "attempt_count": "INTEGER NOT NULL DEFAULT 0",
+        "last_error": "TEXT",
+        "pin_verified": "INTEGER NOT NULL DEFAULT 0",
+        "operation_id": "TEXT",
+    }
+
+    for _, table, _ in _ACCESS_TABLES.values():
+        existing = {
+            row[1] for row in connection.execute(
+                f"PRAGMA table_info({table})"
+            )
+        }
+        for column, definition in columns_to_add.items():
+            if column not in existing:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {definition}"
+                )
+
+        # A crash or restart may occur after a command reaches the lock
+        # and before its result is saved. Do not assume success or failure.
+        connection.execute(f"""
+            UPDATE {table}
+            SET programming_status = 'Uncertain',
+                operation_id = NULL,
+                last_error = 'Interrupted operation; verification required'
+            WHERE programming_status IN ('Programming', 'Removing')
+        """)
+
+
+def _access_doors(connection, kind, record_id):
+    _, table, fk = _access_tables(kind)
+    rows = connection.execute(f"""
+        SELECT a.door_id, d.entity_id, d.enabled,
+               a.programming_status, a.schlage_code_id,
+               a.programmed_at, a.removed_at, a.last_attempt_at,
+               a.attempt_count, a.last_error, a.pin_verified
+        FROM {table} AS a
+        LEFT JOIN doors AS d ON d.door_id = a.door_id
+        WHERE a.{fk} = ?
+        ORDER BY a.door_id
+    """, (record_id,)).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_access_plan(kind, record_id):
+    """Return access configuration and per-door status without any PIN."""
+    parent, _, _ = _access_tables(kind)
+    fields = (
+        "reservation_number, checkin, checkout"
+        if kind == "guest"
+        else "code_name, allowed_days, all_day, start_time, end_time, "
+             "effective_date, expiration_date, enabled"
+    )
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN")
+            row = connection.execute(f"""
+                SELECT id, status, {fields},
+                    (pin IS NOT NULL AND pin != '') AS has_pin
+                FROM {parent} WHERE id = ?
+            """, (record_id,)).fetchone()
+            if row is None:
+                raise ValueError("Access record not found")
+            plan = dict(row)
+            plan["kind"] = kind
+            plan["doors"] = _access_doors(connection, kind, record_id)
+            return plan
+    finally:
+        connection.close()
+
+
+def begin_lock_operation(kind, record_id, door_id, operation):
+    """Persist a single-door operation before any external command.
+
+    The caller must independently enforce schedules, lock availability,
+    PIN collision checks and ownership checks before contacting a lock.
+    This function does not activate the parent access record.
+    """
+    parent, table, fk = _access_tables(kind)
+    if operation not in ("program", "remove"):
+        raise ValueError("Invalid lock operation")
+
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record = connection.execute(f"""
+                SELECT status, pin, pin_lookup
+                FROM {parent} WHERE id = ?
+            """, (record_id,)).fetchone()
+            if record is None:
+                raise ValueError("Access record not found")
+
+            doors = _access_doors(connection, kind, record_id)
+            door = next((d for d in doors if d["door_id"] == door_id), None)
+            if door is None or not door["entity_id"]:
+                raise ValueError("Assigned lock is not configured")
+
+            if operation == "program":
+                if record["status"] not in ("Pending", "Active"):
+                    raise ValueError("Access record cannot be programmed")
+
+                if not doors or any(
+                    not d["entity_id"] or d["enabled"] != 1
+                    for d in doors
+                ):
+                    raise ValueError("All assigned locks must be enabled")
+
+                if kind == "guest":
+                    rooms = [
+                        row[0] for row in connection.execute("""
+                            SELECT room_id FROM reservation_rooms
+                            WHERE reservation_id = ?
+                        """, (record_id,))
+                    ]
+                    required = set(get_required_doors(connection, rooms))
+                    if required != {d["door_id"] for d in doors}:
+                        raise ValueError("Reservation door assignments need review")
+
+                if any(
+                    d["programming_status"] not in (
+                        "Pending", "Removed", "Programmed"
+                    )
+                    for d in doors
+                ):
+                    raise ValueError("Resolve outstanding lock operations first")
+
+                if door["programming_status"] not in ("Pending", "Removed"):
+                    raise ValueError("Lock is already programmed or unresolved")
+
+                if (
+                    door["programming_status"] == "Pending"
+                    and door["schlage_code_id"] is not None
+                ):
+                    raise ValueError("Lock ownership needs verification")
+
+                if not record["pin"]:
+                    if kind != "guest":
+                        raise ValueError("Management PIN is not available")
+                    pin = generate_unique_guest_pin(connection)
+                    connection.execute("""
+                        UPDATE reservations
+                        SET pin = ?, pin_lookup = ?
+                        WHERE id = ?
+                    """, (encrypt_pin(pin), get_pin_lookup(pin), record_id))
+                else:
+                    pin = decrypt_pin(record["pin"])
+                    if get_pin_lookup(pin) != record["pin_lookup"]:
+                        raise RuntimeError("Stored PIN verification failed")
+
+                state = "Programming"
+                saved_id = None
+            else:
+                if door["programming_status"] not in (
+                    "Programmed", "Uncertain"
+                ):
+                    raise ValueError("No confirmed lock code to remove")
+                saved_id = door["schlage_code_id"]
+                if not saved_id:
+                    raise ValueError("Lock code ownership must be verified first")
+                # Removal is permitted even if the lock has been disabled.
+                state = "Removing"
+
+            operation_id = secrets.token_hex(16)
+            connection.execute(f"""
+                UPDATE {table}
+                SET programming_status = ?,
+                    schlage_code_id = ?,
+                    operation_id = ?,
+                    last_attempt_at = CURRENT_TIMESTAMP,
+                    attempt_count = attempt_count + 1,
+                    last_error = NULL,
+                    pin_verified = CASE WHEN ? = 'Programming'
+                        THEN 0 ELSE pin_verified END,
+                    removed_at = CASE WHEN ? = 'Programming'
+                        THEN NULL ELSE removed_at END
+                WHERE {fk} = ? AND door_id = ?
+            """, (
+                state, saved_id, operation_id, state, state,
+                record_id, door_id
+            ))
+
+            # No secret PIN is returned in the operation metadata.
+            return {
+                "kind": kind, "record_id": record_id, "door_id": door_id,
+                "entity_id": door["entity_id"], "operation_id": operation_id,
+                "schlage_code_id": saved_id, "programming_status": state
+            }
+    finally:
+        connection.close()
+
+
+def get_operation_pin(kind, record_id, door_id, operation_id):
+    """Internal use only: decrypt a PIN for a claimed programming operation."""
+    parent, table, fk = _access_tables(kind)
+    connection = get_connection()
+    try:
+        row = connection.execute(f"""
+            SELECT p.pin, p.pin_lookup
+            FROM {parent} AS p
+            JOIN {table} AS a ON a.{fk} = p.id
+            WHERE p.id = ? AND a.door_id = ?
+                AND a.operation_id = ?
+                AND a.programming_status = 'Programming'
+        """, (record_id, door_id, operation_id)).fetchone()
+        if row is None or not row["pin"]:
+            raise ValueError("Programming operation PIN is unavailable")
+        pin = decrypt_pin(row["pin"])
+        if get_pin_lookup(pin) != row["pin_lookup"]:
+            raise RuntimeError("Stored PIN verification failed")
+        return pin
+    finally:
+        connection.close()
+
+
+def finish_lock_operation(
+    kind, record_id, door_id, operation_id, outcome,
+    schlage_code_id=None, pin_verified=False
+):
+    """Persist an independently verified result or an uncertain outcome.
+
+    'Programmed' requires the matching PIN and a verified Schlage code ID.
+    'Removed' requires verification that the owned code is absent.
+    Network failures, ambiguous results and collisions must be recorded
+    as 'Uncertain', never as a successful operation.
+    """
+    _, table, fk = _access_tables(kind)
+    if outcome not in ("Programmed", "Removed", "Uncertain"):
+        raise ValueError("Invalid lock operation outcome")
+    if outcome == "Programmed" and (
+        pin_verified is not True
+        or not isinstance(schlage_code_id, str)
+        or not schlage_code_id.strip()
+    ):
+        raise ValueError("A verified PIN and Schlage code ID are required")
+
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(f"""
+                SELECT programming_status, schlage_code_id
+                FROM {table}
+                WHERE {fk} = ? AND door_id = ? AND operation_id = ?
+            """, (record_id, door_id, operation_id)).fetchone()
+
+            if not row or row["programming_status"] not in (
+                "Programming", "Removing"
+            ):
+                raise ValueError("Operation is no longer current")
+
+            if outcome == "Programmed":
+                if row["programming_status"] != "Programming":
+                    raise ValueError("Operation result does not match request")
+                code_id = schlage_code_id
+            elif outcome == "Removed":
+                if row["programming_status"] != "Removing":
+                    raise ValueError("Operation result does not match request")
+                code_id = row["schlage_code_id"]
+            else:
+                # Never adopt an unverified lock code ID.
+                code_id = row["schlage_code_id"]
+
+            connection.execute(f"""
+                UPDATE {table}
+                SET programming_status = ?,
+                    schlage_code_id = ?,
+                    pin_verified = CASE WHEN ? = 'Programmed'
+                        THEN 1 ELSE 0 END,
+                    programmed_at = CASE WHEN ? = 'Programmed'
+                        THEN CURRENT_TIMESTAMP ELSE programmed_at END,
+                    removed_at = CASE WHEN ? = 'Removed'
+                        THEN CURRENT_TIMESTAMP ELSE removed_at END,
+                    last_error = CASE WHEN ? = 'Uncertain'
+                        THEN 'Lock result uncertain; verification required'
+                        ELSE NULL END,
+                    operation_id = NULL
+                WHERE {fk} = ? AND door_id = ? AND operation_id = ?
+            """, (
+                outcome, code_id, outcome, outcome, outcome, outcome,
+                record_id, door_id, operation_id
+            ))
+            return True
+    finally:
+        connection.close()
