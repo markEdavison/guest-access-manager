@@ -27,6 +27,7 @@ from database import update_management_code
 from database import revoke_management_code
 from database import get_management_code_pin
 from guest_service import get_guest_access_status
+from guest_jobs import guest_jobs, plan_revision, GuestJobError, ACTIONS
 from access_service import (
     get_management_pilot_status,
     program_management_pilot,
@@ -122,7 +123,99 @@ PORT = 8099
 HOST = "0.0.0.0"
 
 class GuestAccessHandler(BaseHTTPRequestHandler):
-    
+
+    def _guest_json(self, status, payload):
+        data = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _guest_post(self, content_length):
+        from http.cookies import SimpleCookie
+        from sessions import get_session_user
+        from auth import verify_csrf_token
+
+        try:
+            cookies = SimpleCookie()
+            cookies.load(self.headers.get("Cookie", ""))
+            session = cookies.get("gam_session")
+            token = session.value if session else None
+        except Exception:
+            token = None
+            cookies = SimpleCookie()
+
+        user = get_session_user(token)
+        if not user or user.get("role") != "admin":
+            self._guest_json(403, {"success": False, "error": "Administrator access required"})
+            return
+
+        content_type = self.headers.get("Content-Type", "")
+        if content_type.split(";", 1)[0].strip().lower() != "application/x-www-form-urlencoded":
+            self._guest_json(415, {"success": False, "error": "Invalid request content type"})
+            return
+
+        try:
+            form = parse_qs(
+                self.rfile.read(content_length).decode("utf-8"),
+                keep_blank_values=True, max_num_fields=6
+            )
+            csrf_cookie = cookies.get("gam_csrf")
+            supplied = form.get("csrf_token", [])
+            if not csrf_cookie or len(supplied) != 1 or not verify_csrf_token(
+                supplied[0], csrf_cookie.value
+            ):
+                raise GuestJobError("Invalid security token", 403)
+
+            expected_fields = (
+                {"csrf_token", "reservation_id", "job_id"}
+                if self.path == "/guest-access-claim-pin"
+                else {"csrf_token", "reservation_id", "action", "revision", "confirm"}
+            )
+            if set(form) != expected_fields or any(len(v) != 1 for v in form.values()):
+                raise GuestJobError("Invalid guest access request", 400)
+
+            fields = {k: v[0] for k, v in form.items()}
+            raw_id = fields["reservation_id"]
+            if (
+                not raw_id.isascii() or not raw_id.isdigit()
+                or len(raw_id) > 18 or int(raw_id) < 1
+            ):
+                raise GuestJobError("Invalid reservation ID", 400)
+            reservation_id = int(raw_id)
+
+            if self.path == "/guest-access-claim-pin":
+                job_id = fields["job_id"]
+                if len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
+                    raise GuestJobError("Invalid verification request", 400)
+                pin = guest_jobs.claim_pin(reservation_id, job_id, token)
+                self._guest_json(200, {"success": True, "pin": pin})
+                return
+
+            revision = fields["revision"]
+            if (
+                fields["action"] not in ACTIONS or fields["confirm"] != "1"
+                or len(revision) != 64
+                or any(c not in "0123456789abcdef" for c in revision)
+            ):
+                raise GuestJobError("Confirm the current guest access plan first", 400)
+
+            result = guest_jobs.start(reservation_id, fields["action"], revision, token)
+            self._guest_json(202, {"success": True, **result})
+
+        except GuestJobError as error:
+            self._guest_json(error.status, {"success": False, "error": str(error)})
+        except (UnicodeDecodeError, ValueError):
+            self._guest_json(400, {"success": False, "error": "Invalid or outdated guest access request"})
+        except Exception as error:
+            print("Guest access request failed:", type(error).__name__, flush=True)
+            self._guest_json(500, {
+                "success": False,
+                "error": "Unable to complete request; refresh status before retrying"
+            })
 
     def do_POST(self):
         from sessions import get_session_user
@@ -138,6 +231,10 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         if content_length <= 0 or content_length > 4096:
             self.send_error(413, "Invalid request size")
             return
+        if self.path in ("/guest-access-action", "/guest-access-claim-pin"):
+            self._guest_post(content_length)
+            return
+
         if self.path in (
             "/save-management-code",
             "/update-management-code",
@@ -243,6 +340,12 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                     if field("confirm") != "1":
                         raise ValueError("Confirm the test operation first")
 
+                    if guest_jobs.busy():
+                        send_management_result(409, {
+                            "success": False,
+                            "error": "A guest access operation is running. Try again when it finishes."
+                        })
+                        return
                     result = PILOT_ACTIONS[self.path](code_id)
                     if (
                         self.path == "/program-management-test"
@@ -403,6 +506,9 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 self.send_error(400, "Invalid lock settings")
                 return
 
+            if guest_jobs.busy():
+                self.send_error(409, "Guest access operation is running")
+                return
             door_id = door_ids[0]
             enabled = enabled_values[0] == "1"
 
@@ -539,6 +645,9 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 self.send_error(400, "Invalid reservation ID")
                 return
 
+            if guest_jobs.busy(reservation_id):
+                self.send_error(409, "Guest access operation is running")
+                return
             try:
                 cancelled = cancel_reservation(reservation_id)
             except Exception:
@@ -713,6 +822,10 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                         self.send_error(400, "Invalid reservation ID")
                         return
 
+
+                    if guest_jobs.busy(reservation_id):
+                        self.send_error(409, "Guest access operation is running")
+                        return
 
                     updated = update_reservation(
                         reservation_id,
@@ -1385,8 +1498,8 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             return
 
 
-        # Read-only guest access preview. No PIN allocation, disclosure
-        # or lock commands are supported by this route.
+        # Read-only access plan and background progress. A GET never sends
+        # commands or returns a PIN.
         if self.path.partition("?")[0] == "/guest-access-plan":
             from http.cookies import SimpleCookie
             from sessions import get_session_user
@@ -1426,6 +1539,9 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 return
 
             try:
+                # Snapshot before the DB read so a completed job cannot
+                # be paired with a pre-completion database snapshot.
+                job_state = guest_jobs.snapshot(reservation_id, token)
                 plan = get_guest_access_status(reservation_id)
                 # Allowlist dashboard fields. Do not send PINs,
                 # vendor code identifiers or internal error details.
@@ -1434,11 +1550,14 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                         "reservation_id", "reservation_number", "status",
                         "start", "end", "door_count", "unavailable_doors",
                         "all_doors_configured_and_enabled",
-                        "verified_door_count", "expired"
+                        "verified_door_count", "expired",
+                        "can_program", "can_reveal", "can_remove",
+                        "live_programming_enabled"
                     )
                 }
-                # This release has no live guest access HTTP actions.
-                output["preview_only"] = True
+                output["preview_only"] = not plan["live_programming_enabled"]
+                output["revision"] = plan_revision(plan)
+                output.update(job_state)
                 output["doors"] = [
                     {
                         "door_id": door["door_id"],
@@ -2619,6 +2738,36 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     margin-bottom: 0;
 }
 
+#guest-access-pin-display {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    background: #f0fdf4;
+    border: 1px solid #bbdfc3;
+    border-radius: 8px;
+    padding: 12px;
+    margin-top: 12px;
+}
+
+#guest-access-pin-value {
+    font-weight: 700;
+    font-size: 26px;
+    letter-spacing: 5px;
+    font-variant-numeric: tabular-nums;
+}
+
+#guest-access-operation {
+    line-height: 1.5;
+    font-weight: 600;
+    margin: 12px 0 0;
+}
+
+#guest-access-cancel:not(:disabled),
+#guest-access-remove:not(:disabled) {
+    background: #b91c1c;
+}
+
+
 @media (max-width: 650px) {
     .guest-access-selector {
         grid-template-columns: minmax(0, 1fr);
@@ -3070,7 +3219,8 @@ function formatReservationDate(value) {
         hour12: true
     });
 }
-fetch("reservations")
+function loadSavedReservations() {
+return fetch("reservations", {cache: "no-store"})
     .then(response => {
         if (!response.ok) {
             throw new Error("Request failed");
@@ -3320,17 +3470,19 @@ fetch("reservations")
             actions.appendChild(buttonGroup);        });
 
         container.appendChild(table);
-        document.getElementById("show-cancelled")
-            .addEventListener("change", function() {
-                container.querySelectorAll(".cancelled-reservation")
-                    .forEach(row => {
-                        row.hidden = !this.checked;
-                    });
-            });    })
+        document.getElementById("show-cancelled").onchange = function() {
+            container.querySelectorAll(".cancelled-reservation")
+                .forEach(row => {
+                    row.hidden = !this.checked;
+                });
+        };
+    })
     .catch(() => {
         document.getElementById("saved-reservations").textContent =
             "Unable to load saved reservations.";
     });
+}
+loadSavedReservations();
 </script>
 
             <section id="page-locks" class="page-section">
@@ -3408,7 +3560,7 @@ fetch("a101-status")
             <section id="page-guest-access" class="page-section">
                 <h2>Guest Access Management</h2>
 
-                <div class="guest-access-notice">
+                <div id="guest-access-notice" class="guest-access-notice">
                     <strong>Preview mode.</strong>
                     Review reservation schedules and assigned locks.
                     Live guest PIN programming is disabled until physical
@@ -3477,11 +3629,18 @@ fetch("a101-status")
                         <p>One four-digit PIN for all assigned doors.
                             The PIN may be programmed ahead of arrival, with access
                             limited to the reservation dates and times.</p>
-                        <div class="guest-access-actions">
-                            <button type="button" disabled>Program Guest PIN</button>
-                            <button type="button" disabled>Show Guest PIN</button>
-                            <button type="button" disabled>Remove Guest Access</button>
+                        <div id="guest-access-pin-display" hidden>
+                            <span id="guest-access-pin-value"></span>
+                            <button type="button" class="secondary-button" id="guest-access-hide-pin">Hide PIN</button>
                         </div>
+                        <div class="guest-access-actions">
+                            <button type="button" id="guest-access-program" disabled>Program Guest PIN</button>
+                            <button type="button" id="guest-access-reveal" disabled>Show Guest PIN</button>
+                            <button type="button" id="guest-access-remove" disabled>Remove Guest Access</button>
+                            <button type="button" id="guest-access-cancel" disabled hidden>Cancel &amp; Remove</button>
+                            <button type="button" id="guest-access-complete" disabled hidden>Complete Checkout</button>
+                        </div>
+                        <p id="guest-access-operation" role="status" aria-live="polite" hidden></p>
                     </div>
 
                     <div class="guest-access-card">
@@ -3510,9 +3669,143 @@ fetch("a101-status")
 let guestAccessReservations = [];
 let guestAccessRequest = 0;
 let guestAccessListRequest = 0;
+let guestAccessCurrentPlan = null;
+let guestAccessPollTimer = null;
+let guestAccessPinTimer = null;
+let guestAccessPendingReveal = null;
+let guestAccessSubmitting = false;
+let guestAccessActionSequence = 0;
+const guestAccessActions = ["program", "reveal", "remove", "cancel", "complete"];
 
 function guestAccessElement(id) {
     return document.getElementById("guest-access-" + id);
+}
+
+function guestAccessPageActive() {
+    return document.getElementById("page-guest-access").classList.contains("active");
+}
+
+function hideGuestAccessPin() {
+    clearTimeout(guestAccessPinTimer);
+    guestAccessElement("pin-value").textContent = "";
+    guestAccessElement("pin-display").hidden = true;
+}
+
+function stopGuestAccessView() {
+    ++guestAccessRequest;
+    ++guestAccessListRequest;
+    ++guestAccessActionSequence;
+    clearTimeout(guestAccessPollTimer);
+    guestAccessPendingReveal = null;
+    guestAccessSubmitting = false;
+    guestAccessCurrentPlan = null;
+    hideGuestAccessPin();
+}
+
+function setGuestAccessButtons(plan) {
+    const busy = !plan || plan.busy || guestAccessSubmitting;
+    const permissions = plan ? {
+        program: plan.can_program,
+        reveal: plan.can_reveal,
+        remove: plan.can_remove,
+        cancel: plan.can_remove,
+        complete: plan.can_remove && plan.expired
+    } : {};
+    for (const action of guestAccessActions) {
+        guestAccessElement(action).disabled = busy || !permissions[action];
+    }
+    guestAccessElement("cancel").hidden = !plan || !plan.can_remove;
+    guestAccessElement("complete").hidden = !plan || !plan.can_remove || !plan.expired;
+}
+
+function setGuestAccessOperation(message, state = "") {
+    const line = guestAccessElement("operation");
+    line.textContent = message;
+    line.hidden = !message;
+    line.className = state === "Succeeded" ? "guest-access-ok" :
+        (state === "Failed" ? "guest-access-warning" : "guest-access-muted");
+}
+
+async function guestAccessPost(endpoint, fields) {
+    const body = new URLSearchParams({...fields, csrf_token: "{{CSRF_TOKEN}}"});
+    const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {"Content-Type": "application/x-www-form-urlencoded"},
+        body, cache: "no-store"
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.success) {
+        throw new Error(result.error || "Request failed; refresh status before retrying.");
+    }
+    return result;
+}
+
+async function claimGuestAccessPin(plan, request) {
+    const pending = guestAccessPendingReveal;
+    if (document.hidden || !pending || !plan.job || plan.job.job_id !== pending.job_id ||
+        plan.reservation_id !== pending.reservation_id ||
+        plan.job.state === "Running") return;
+    guestAccessPendingReveal = null;
+    if (plan.job.state !== "Succeeded") return;
+    if (!plan.job.pin_ready) {
+        setGuestAccessOperation("PIN verification expired or unavailable. Select Show Guest PIN again.", "Failed");
+        return;
+    }
+    try {
+        const result = await guestAccessPost("guest-access-claim-pin", {
+            reservation_id: String(plan.reservation_id),
+            job_id: pending.job_id
+        });
+        if (request !== guestAccessRequest || !guestAccessPageActive() || document.hidden) return;
+        if (!/^[0-9]{4}$/.test(result.pin)) throw new Error("PIN result could not be verified.");
+        guestAccessElement("pin-value").textContent = result.pin;
+        guestAccessElement("pin-display").hidden = false;
+        guestAccessPinTimer = setTimeout(hideGuestAccessPin, 30000);
+    } catch (error) {
+        if (request === guestAccessRequest && guestAccessPageActive()) {
+            setGuestAccessOperation(error.message, "Failed");
+        }
+    }
+}
+
+async function startGuestAccessAction(action) {
+    const plan = guestAccessCurrentPlan;
+    if (!plan || guestAccessElement(action).disabled || guestAccessSubmitting) return;
+    const confirmations = {
+        program: "Program one guest PIN on all " + plan.door_count + " assigned locks? " +
+            formatGuestAccessTime(plan.start) + " through " + formatGuestAccessTime(plan.end),
+        reveal: "Verify every assigned lock and display the guest PIN?",
+        remove: "Remove guest access from every assigned lock? The reservation will return to Pending.",
+        cancel: "Cancel this reservation and remove guest access from every assigned lock?",
+        complete: "Complete checkout and verify removal of the expired guest PIN?"
+    };
+    if (!confirm(plan.reservation_number + ": " + confirmations[action])) return;
+    hideGuestAccessPin();
+    guestAccessPendingReveal = null;
+    const actionSequence = ++guestAccessActionSequence;
+    guestAccessSubmitting = true;
+    setGuestAccessButtons(plan);
+    setGuestAccessOperation("Starting guest access operation...");
+    try {
+        const result = await guestAccessPost("guest-access-action", {
+            reservation_id: String(plan.reservation_id),
+            action,
+            revision: plan.revision,
+            confirm: "1"
+        });
+        if (actionSequence !== guestAccessActionSequence || !guestAccessPageActive()) return;
+        if (action === "reveal" && String(plan.reservation_id) === guestAccessElement("reservation").value) {
+            guestAccessPendingReveal = {job_id: result.job_id, reservation_id: plan.reservation_id};
+        }
+        guestAccessSubmitting = false;
+        await loadGuestAccessPlan(true);
+    } catch (error) {
+        if (actionSequence !== guestAccessActionSequence || !guestAccessPageActive()) return;
+        guestAccessSubmitting = false;
+        setGuestAccessOperation(error.message, "Failed");
+        setGuestAccessButtons(null);
+        guestAccessElement("message").textContent = "Refresh status before trying another operation.";
+    }
 }
 
 function formatGuestAccessTime(value) {
@@ -3584,16 +3877,45 @@ function renderGuestAccessPlan(reservation, plan) {
     } else if (plan.expired) {
         readiness = "Access window has ended. Do not issue a PIN.";
     } else if (plan.status === "Review" || plan.status === "Removing") {
-        readiness = "Access requires review. Do not issue a PIN.";
+        readiness = "Access requires review or removal. Do not issue a PIN.";
+    } else if (plan.status === "Preparing") {
+        readiness = "Programming in progress. Do not issue a PIN.";
     } else if (!plan.door_count) {
         readiness = "No assigned locks. Review this reservation.";
     } else if (!plan.all_doors_configured_and_enabled) {
         readiness = plan.unavailable_doors.length +
             " assigned lock(s) not enabled or configured. All assigned locks are required.";
-    } else {
+    } else if (!plan.live_programming_enabled) {
         readiness = "All assigned locks are enabled. Live programming remains disabled.";
+    } else if (plan.can_reveal) {
+        readiness = "All assigned locks were verified. Reverify to show the guest PIN.";
+    } else if (plan.can_program) {
+        readiness = "Ready to program the scheduled guest PIN.";
+    } else {
+        readiness = "Refresh access status before issuing a PIN.";
     }
     guestAccessElement("pin-status").textContent = readiness;
+    const notice = guestAccessElement("notice");
+    notice.hidden = plan.live_programming_enabled;
+    guestAccessCurrentPlan = plan;
+    setGuestAccessButtons(plan);
+
+    const job = plan.job;
+    if (job && (job.state === "Running" || job.state === "Failed" || job.state === "Succeeded")) {
+        setGuestAccessOperation(job.message, job.state);
+    } else if (plan.busy) {
+        setGuestAccessOperation("Another reservation has a lock operation in progress.");
+    } else {
+        setGuestAccessOperation("");
+    }
+    if (plan.busy && plan.busy_reservation_id !== plan.reservation_id) {
+        setGuestAccessOperation("Another reservation has a lock operation in progress.");
+    }
+    reservation.status = plan.status;
+    const selectedOption = guestAccessElement("reservation").selectedOptions[0];
+    if (selectedOption) selectedOption.textContent = reservation.reservation_number + " — " +
+        reservation.guest_name + " — " +
+        guestAccessOptionDate(reservation.checkin) + " (" + reservation.status + ")";
 
     const rows = guestAccessElement("door-list");
     rows.replaceChildren();
@@ -3625,19 +3947,28 @@ function renderGuestAccessPlan(reservation, plan) {
     guestAccessElement("detail-panel").hidden = false;
 }
 
-async function loadGuestAccessPlan() {
+async function loadGuestAccessPlan(poll = false) {
+    clearTimeout(guestAccessPollTimer);
     const request = ++guestAccessRequest;
+    if (!guestAccessPageActive()) return;
+    if (!poll) {
+        guestAccessPendingReveal = null;
+        hideGuestAccessPin();
+    }
+    guestAccessCurrentPlan = null;
+    setGuestAccessButtons(null);
     const select = guestAccessElement("reservation");
     const reservation = guestAccessReservations.find(
         item => String(item.id) === select.value
     );
-    guestAccessElement("detail-panel").hidden = true;
+    if (!poll) guestAccessElement("detail-panel").hidden = true;
     const message = guestAccessElement("message");
     if (!reservation) {
+        guestAccessElement("detail-panel").hidden = true;
         message.textContent = "Select a reservation to view its access plan.";
         return;
     }
-    message.textContent = "Loading access plan...";
+    if (!poll) message.textContent = "Loading access plan...";
     try {
         const result = await fetch(
             "guest-access-plan?reservation_id=" + encodeURIComponent(String(reservation.id)),
@@ -3649,17 +3980,31 @@ async function loadGuestAccessPlan() {
             throw new Error("Unable to load guest access plan.");
         }
         const plan = await result.json();
-        if (request !== guestAccessRequest) return;
+        if (request !== guestAccessRequest || !guestAccessPageActive()) return;
         renderGuestAccessPlan(reservation, plan);
         message.textContent = "Showing " + reservation.reservation_number +
-            " — saved access status.";
+            (plan.busy ? " — operation in progress." : " — saved access status.");
+        if (plan.busy) {
+            hideGuestAccessPin();
+            guestAccessPollTimer = setTimeout(() => loadGuestAccessPlan(true), 2000);
+        } else {
+            await claimGuestAccessPin(plan, request);
+        }
     } catch (error) {
-        if (request !== guestAccessRequest) return;
+        if (request !== guestAccessRequest || !guestAccessPageActive()) return;
+        setGuestAccessButtons(null);
+        hideGuestAccessPin();
         message.textContent = error.message || "Unable to load guest access plan.";
     }
 }
 
 async function loadGuestAccessReservations() {
+    if (!guestAccessPageActive()) return;
+    clearTimeout(guestAccessPollTimer);
+    guestAccessPendingReveal = null;
+    hideGuestAccessPin();
+    guestAccessCurrentPlan = null;
+    setGuestAccessButtons(null);
     const request = ++guestAccessListRequest;
     ++guestAccessRequest;
     const select = guestAccessElement("reservation");
@@ -3719,8 +4064,19 @@ async function loadGuestAccessReservations() {
     }
 }
 
-guestAccessElement("reservation").addEventListener("change", loadGuestAccessPlan);
+guestAccessElement("reservation").addEventListener("change", () => loadGuestAccessPlan());
 guestAccessElement("refresh").addEventListener("click", loadGuestAccessReservations);
+for (const action of guestAccessActions) {
+    guestAccessElement(action).addEventListener("click", () => startGuestAccessAction(action));
+}
+guestAccessElement("hide-pin").addEventListener("click", hideGuestAccessPin);
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+        guestAccessPendingReveal = null;
+        hideGuestAccessPin();
+    }
+});
+window.addEventListener("pagehide", stopGuestAccessView);
 </script>
             <section id="page-management-codes" class="page-section">
                 <h2>Management Codes</h2>
@@ -4057,6 +4413,12 @@ guestAccessElement("refresh").addEventListener("click", loadGuestAccessReservati
                     .addEventListener("click", resetReservationForm);
 
                 function showPage(pageName) {
+        if (pageName !== "guest-access") {
+            stopGuestAccessView();
+        }
+        if (pageName === "reservations") {
+            loadSavedReservations();
+        }
         if (pageName !== "management-codes") {
             if (typeof hideManagementPilotPin === "function") {
                 hideManagementPilotPin();
