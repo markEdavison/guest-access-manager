@@ -219,6 +219,70 @@ def _schedule_matches(code, window):
         return False
 
 
+def _schedule_diagnostic(code, window):
+    """Diagnostic metadata only; no PINs, code names, IDs or raw responses."""
+    schedule = code.get("schedule")
+    result = {
+        "requested_start": window[0].isoformat() if window else None,
+        "requested_end": window[1].isoformat() if window else None,
+        "returned_schedule_present": code["schedule_present"],
+        "returned_schedule_kind": type(schedule).__name__,
+        "schedule_matches": _schedule_matches(code, window),
+        "disabled_flag_type": type(code["disabled"]).__name__,
+        "disabled_flag": code["disabled"] if type(code["disabled"]) is bool
+            else ("0" if type(code["disabled"]) is int and code["disabled"] == 0
+                  else "1" if type(code["disabled"]) is int and code["disabled"] == 1
+                  else "unexpected")
+    }
+    if isinstance(schedule, dict):
+        for field in ("type", "schedule_type"):
+            value = schedule.get(field)
+            if isinstance(value, str) and re.fullmatch(r"[A-Za-z_-]{1,64}", value):
+                result["returned_" + field] = value
+            elif field in schedule:
+                result["returned_" + field] = "not recognized"
+        # Schlage versions may return different time-field names. Record
+        # recognized fields and their ISO timestamps without raw values.
+        allowed_fields = (
+            "type", "schedule_type", "start_datetime", "end_datetime",
+            "start_time", "end_time", "startDateTime", "endDateTime",
+            "start", "end", "start_date", "end_date", "days_of_week", "windows"
+        )
+        result["returned_fields"] = [
+            field for field in allowed_fields if field in schedule
+        ]
+        result["unrecognized_field_count"] = sum(
+            field not in allowed_fields for field in schedule
+        )
+        for field in (
+            "start_datetime", "end_datetime", "start_time", "end_time",
+            "startDateTime", "endDateTime", "start", "end",
+            "start_date", "end_date"
+        ):
+            if field not in schedule:
+                continue
+            value = schedule[field]
+            if isinstance(value, str) and re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+                r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-][0-9]{2}:[0-9]{2})?",
+                value
+            ):
+                try:
+                    value = datetime.fromisoformat(value).isoformat()
+                except ValueError:
+                    value = "invalid datetime"
+            elif isinstance(value, str) and re.fullmatch(
+                r"(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{2}:[0-9]{2}(?::[0-9]{2})?)",
+                value
+            ):
+                # Date-only or time-only fields are useful diagnostics too.
+                pass
+            else:
+                value = "not an ISO datetime"
+            result["returned_" + field] = value
+    return result
+
+
 def _result(success, status, message, code_id=None,
             pin_verified=False, schedule_verified=False, command_sent=False):
     # A result may be displayed in the UI; never add a PIN or raw response.
@@ -284,6 +348,7 @@ def program_lock_code(
         pass
 
     owned_candidate = None
+    schedule_diagnostic = None
     for attempt in range(VERIFY_ATTEMPTS):
         try:
             code = _find_code(_read_codes(entity_id), code_name)
@@ -301,12 +366,18 @@ def program_lock_code(
                 # Newly observed matching name and PIN, but not a valid
                 # schedule. Remember the candidate for guarded cleanup.
                 owned_candidate = code["id"]
+                schedule_diagnostic = _schedule_diagnostic(code, window)
         except LockServiceError:
             pass
         if attempt < VERIFY_ATTEMPTS - 1:
             time.sleep(VERIFY_DELAY)
 
     if owned_candidate:
+        if schedule_diagnostic is not None:
+            print(
+                "GAM schedule diagnostic: " + json.dumps(schedule_diagnostic),
+                flush=True
+            )
         # Do not leave a known incorrectly scheduled code on the lock.
         # Removal rechecks its ID and name; no unrelated code is deleted.
         cleanup = remove_lock_code(entity_id, code_name, owned_candidate)
