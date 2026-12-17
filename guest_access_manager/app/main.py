@@ -26,6 +26,93 @@ from database import save_management_code
 from database import update_management_code
 from database import revoke_management_code
 from database import get_management_code_pin
+from access_service import (
+    get_management_pilot_status,
+    program_management_pilot,
+    remove_management_pilot,
+    reconcile_management_pilot,
+    PILOT_DOOR_ID
+)
+
+# The existing authenticated management-code handler dispatches these
+# explicit actions. No action runs automatically or from a GET request.
+PILOT_ACTIONS = {
+    "/program-management-test": program_management_pilot,
+    "/remove-management-test": remove_management_pilot,
+    "/reconcile-management-test": reconcile_management_pilot
+}
+
+
+def record_pilot_window(code_id, result):
+    status = get_management_pilot_status(code_id)
+    door = status["door"]
+    if door["programming_status"] != "Programmed":
+        raise RuntimeError("Test programming result is no longer current")
+
+    details = {
+        "management_code_id": code_id,
+        "schlage_code_id": door["schlage_code_id"],
+        "programmed_at": door["programmed_at"],
+        "start": result["start"],
+        "end": result["end"]
+    }
+    connection = get_connection()
+    try:
+        with connection:
+            connection.execute(
+                "INSERT INTO access_events (door_id, event_type, details) "
+                "VALUES (?, ?, ?)",
+                (PILOT_DOOR_ID, "management_pilot_programmed",
+                 json.dumps(details))
+            )
+    finally:
+        connection.close()
+
+
+def get_management_pilot_states(codes):
+    # Persisted time windows are tied to the verified Schlage ID and
+    # programming timestamp, so a previous test's times are not reused.
+    connection = get_connection()
+    try:
+        events = connection.execute(
+            "SELECT details FROM access_events "
+            "WHERE door_id = ? AND event_type = ? ORDER BY id DESC",
+            (PILOT_DOOR_ID, "management_pilot_programmed")
+        ).fetchall()
+    finally:
+        connection.close()
+
+    windows = {}
+    for event in events:
+        try:
+            item = json.loads(event["details"])
+            key = (
+                item["management_code_id"], item["schlage_code_id"],
+                item["programmed_at"]
+            )
+            if key not in windows:
+                windows[key] = {"start": item["start"], "end": item["end"]}
+        except (ValueError, TypeError, KeyError):
+            continue
+
+    tests = []
+    for code in codes:
+        if not code["code_name"].strip().upper().startswith("TEST "):
+            continue
+        try:
+            status = get_management_pilot_status(code["id"])
+        except ValueError:
+            continue
+        door = status["door"]
+        if door["programming_status"] == "Programmed":
+            status["window"] = windows.get((
+                code["id"], door["schlage_code_id"], door["programmed_at"]
+            ))
+        else:
+            status["window"] = None
+        tests.append(status)
+    return tests
+
 
 from urllib.parse import parse_qs
 PORT = 8099
@@ -54,7 +141,8 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
             "/save-management-code",
             "/update-management-code",
             "/revoke-management-code",
-            "/reveal-management-pin"
+            "/reveal-management-pin",
+            *PILOT_ACTIONS
         ):
             from http.cookies import SimpleCookie
             from auth import verify_csrf_token
@@ -123,6 +211,16 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 })
                 return
 
+            if self.path in PILOT_ACTIONS:
+                content_type = self.headers.get("Content-Type", "")
+                if content_type.split(";", 1)[0].strip().lower() != \
+                        "application/x-www-form-urlencoded":
+                    send_management_result(415, {
+                        "success": False,
+                        "error": "Invalid test request content type"
+                    })
+                    return
+
             def field(name, default=""):
                 values = form.get(name, [default])
 
@@ -139,6 +237,34 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
 
                     if code_id <= 0:
                         raise ValueError("Invalid management code ID")
+
+                if self.path in PILOT_ACTIONS:
+                    if field("confirm") != "1":
+                        raise ValueError("Confirm the test operation first")
+
+                    result = PILOT_ACTIONS[self.path](code_id)
+                    if (
+                        self.path == "/program-management-test"
+                        and result["success"]
+                    ):
+                        try:
+                            record_pilot_window(code_id, result)
+                        except Exception:
+                            # The lock may have been programmed successfully;
+                            # do not misreport that it failed or retry it.
+                            print("Unable to save test time window", flush=True)
+                            result["message"] += (
+                                "; time-window history could not be saved"
+                            )
+                            result["window_recorded"] = False
+
+                    if not result["success"]:
+                        result["error"] = result["message"]
+
+                    send_management_result(
+                        200 if result["success"] else 409, result
+                    )
+                    return
 
                 if self.path == "/reveal-management-pin":
                     pin = get_management_code_pin(code_id)
@@ -207,7 +333,12 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
 
                 send_management_result(500, {
                     "success": False,
-                    "error": "Unable to save management code"
+                    "error": (
+                        "Test operation could not be completed; refresh "
+                        "the test status before retrying"
+                        if self.path in PILOT_ACTIONS
+                        else "Unable to save management code"
+                    )
                 })
 
             return 
@@ -1129,7 +1260,8 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 codes = get_management_codes()
 
                 body = json.dumps({
-                    "codes": codes
+                    "codes": codes,
+                    "pilot_tests": get_management_pilot_states(codes)
                 }).encode("utf-8")
 
                 self.send_response(200)
@@ -2193,6 +2325,71 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     font-size: 13px;
 }
 
+#management-pilot-card {
+    border: 1px solid #cbd5e1;
+    border-radius: 10px;
+    background: #f8fafc;
+    padding: 20px;
+    margin-top: 24px;
+}
+
+#management-pilot-card h3 {
+    margin-top: 0;
+}
+
+.management-pilot-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 16px;
+    align-items: start;
+}
+
+@media (max-width: 700px) {
+    .management-pilot-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+#management-pilot-select {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.management-pilot-details {
+    display: grid;
+    gap: 6px;
+    line-height: 1.5;
+}
+
+.management-pilot-details p {
+    margin: 0;
+}
+
+.management-pilot-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 16px;
+}
+
+.management-pilot-actions button {
+    margin: 0;
+}
+
+#management-pilot-pin {
+    font-weight: 700;
+    font-size: 20px;
+    letter-spacing: 4px;
+    font-variant-numeric: tabular-nums;
+}
+
+#management-pilot-message {
+    min-height: 1.3em;
+    margin-bottom: 0;
+}
+
+#management-pilot-window[hidden],
+#management-pilot-pin[hidden],
 #management-admin-content[hidden],
 #management-access-message[hidden] {
     display: none;
@@ -3186,12 +3383,59 @@ fetch("a101-status")
                             aria-live="polite"></p>
 
                         <p class="management-notice">
-                            Saved codes remain inactive.
-                            Automatic lock programming is not yet available.
-                            Use test PINs only.
+                            Saving a code does not program a lock.
+                            Automatic guest and recurring management access
+                            are not enabled yet.
                         </p>
                         
                     </form>
+
+                    <section id="management-pilot-card"
+                        aria-labelledby="management-pilot-heading">
+                        <h3 id="management-pilot-heading">A101 Main — Timed PIN Test</h3>
+                        <p>Create a code named <strong>TEST A101</strong> with
+                            only A101 Main selected. This pilot programs a
+                            temporary PIN for up to 15 minutes.</p>
+
+                        <div class="management-pilot-grid">
+                            <div class="form-field">
+                                <label for="management-pilot-select">Saved test code</label>
+                                <select id="management-pilot-select" disabled>
+                                    <option value="">Loading tests...</option>
+                                </select>
+                            </div>
+                            <div class="management-pilot-details">
+                                <p>Lock: <strong>A101 Main</strong></p>
+                                <p>Status: <strong id="management-pilot-status"
+                                    aria-live="polite">Not selected</strong></p>
+                                <div id="management-pilot-window" hidden>
+                                    <p>Starts: <strong id="management-pilot-start"></strong></p>
+                                    <p>Expires: <strong id="management-pilot-end"></strong></p>
+                                </div>
+                                <p id="management-pilot-pin" hidden></p>
+                            </div>
+                        </div>
+
+                        <div class="management-pilot-actions">
+                            <button type="button" id="management-pilot-program"
+                                disabled>Program Test PIN</button>
+                            <button type="button" id="management-pilot-remove"
+                                class="management-revoke" disabled>Remove Test PIN</button>
+                            <button type="button" id="management-pilot-reconcile"
+                                class="secondary-button" disabled>Verify and Recover</button>
+                            <button type="button" id="management-pilot-show"
+                                class="secondary-button" disabled>Show Test PIN</button>
+                            <button type="button" id="management-pilot-refresh"
+                                class="secondary-button">Refresh Status</button>
+                        </div>
+                        <p class="management-notice">
+                            Test the actual keypad during and after the
+                            scheduled window. A successful API result alone
+                            is not physical keypad confirmation.
+                        </p>
+                        <p id="management-pilot-message" role="status"
+                            aria-live="polite"></p>
+                    </section>
 
                     <h3>Saved Management Codes</h3>
 
@@ -3271,6 +3515,9 @@ fetch("a101-status")
 
                 function showPage(pageName) {
         if (pageName !== "management-codes") {
+            if (typeof hideManagementPilotPin === "function") {
+                hideManagementPilotPin();
+            }
             const managementPin = document.getElementById(
                 "management-pin"
             );
@@ -3670,6 +3917,10 @@ fetch("a101-status")
             "management-door-list"
         );
 
+        const previousSelection = new Set(
+            [...container.querySelectorAll(".management-door-checkbox:checked")]
+                .map(box => box.value)
+        );
         container.replaceChildren();
 
         const suites = new Map();
@@ -3726,6 +3977,7 @@ fetch("a101-status")
                 box.value = door.door_id;
                 box.dataset.building = door.building;
                 box.className = "management-door-checkbox";
+                box.checked = previousSelection.has(door.door_id);
 
                 box.addEventListener(
                     "change",
@@ -4070,7 +4322,7 @@ fetch("a101-status")
 
         if (!response.ok || !result.success) {
             throw new Error(
-                result.error || "Management code request failed"
+                result.error || result.message || "Management code request failed"
             );
         }
 
@@ -4210,7 +4462,235 @@ fetch("a101-status")
             managementBusy = false;
             button.disabled = false;
         }
-    }    async function loadManagementCodes() {
+    }
+
+    // The pilot shares the existing busy flag, preventing concurrent
+    // management writes from the same browser.
+    let managementPilotTests = new Map();
+    let managementPilotPinTimer = null;
+
+    function pilotElement(suffix) {
+        return document.getElementById("management-pilot-" + suffix);
+    }
+
+    function selectedPilot() {
+        return managementPilotTests.get(pilotElement("select").value);
+    }
+
+    function hideManagementPilotPin() {
+        if (managementPilotPinTimer !== null) {
+            clearTimeout(managementPilotPinTimer);
+            managementPilotPinTimer = null;
+        }
+        const pin = pilotElement("pin");
+        pin.textContent = "";
+        pin.hidden = true;
+        pilotElement("show").textContent = "Show Test PIN";
+    }
+
+    function showPilotMessage(message, success) {
+        const element = pilotElement("message");
+        element.textContent = message;
+        element.className = success
+            ? "management-success" : "management-error";
+    }
+
+    function formatPilotTime(value) {
+        const date = new Date(value);
+        if (!value || Number.isNaN(date.getTime())) return "Not recorded";
+        return new Intl.DateTimeFormat("en-US", {
+            timeZone: "America/Chicago",
+            month: "short", day: "numeric",
+            hour: "numeric", minute: "2-digit",
+            timeZoneName: "short"
+        }).format(date);
+    }
+
+    function pilotStatusLabel(test) {
+        if (!test) return "No eligible test selected";
+        const state = test.door.programming_status;
+        if (state === "Programmed") {
+            if (!test.window) return "Programmed — window not recorded";
+            const start = Date.parse(test.window.start);
+            const end = Date.parse(test.window.end);
+            if (!Number.isFinite(start) || !Number.isFinite(end)) {
+                return "Programmed — window needs review";
+            }
+            if (Date.now() >= end) return "Scheduled window ended — remove test PIN";
+            if (Date.now() < start) return "Verified — waiting for start";
+            return "Verified — scheduled access window";
+        }
+        const labels = {
+            Pending: "Ready — not programmed",
+            Removed: "Removal verified",
+            Programming: "Programming…",
+            Removing: "Removing…",
+            Uncertain: "Verification required — do not use PIN"
+        };
+        if (state === "Pending" && !test.door.enabled) {
+            return "Enable A101 Main in Lock Management";
+        }
+        return labels[state] || state;
+    }
+
+    function refreshPilotDetails() {
+        const test = selectedPilot();
+        const state = test ? test.door.programming_status : "";
+        const status = pilotElement("status");
+        status.textContent = pilotStatusLabel(test);
+        status.className = state === "Uncertain" ? "management-error"
+            : ["Programmed", "Removed"].includes(state)
+                ? "management-success" : "management-pending";
+
+        const window = test && test.window;
+        pilotElement("window").hidden = !window;
+        pilotElement("start").textContent = window ? formatPilotTime(window.start) : "";
+        pilotElement("end").textContent = window ? formatPilotTime(window.end) : "";
+
+        pilotElement("select").disabled = managementBusy || !managementPilotTests.size;
+        pilotElement("program").disabled = managementBusy || !test || !test.can_program;
+        pilotElement("remove").disabled = managementBusy || !test || !test.can_remove;
+        pilotElement("reconcile").disabled =
+            managementBusy || !test || !test.can_reconcile;
+        pilotElement("show").disabled = managementBusy || !test
+            || ["Uncertain", "Programming", "Removing"].includes(state);
+        pilotElement("refresh").disabled = managementBusy;
+    }
+
+    function renderManagementPilot(tests) {
+        hideManagementPilotPin();
+        const select = pilotElement("select");
+        const previous = select.value;
+        managementPilotTests = new Map(
+            tests.map(test => [String(test.code_id), test])
+        );
+        select.replaceChildren();
+        if (!tests.length) {
+            const option = document.createElement("option");
+            option.value = "";
+            option.textContent = "Create TEST A101 first";
+            select.appendChild(option);
+        } else {
+            tests.forEach(test => {
+                const option = document.createElement("option");
+                option.value = String(test.code_id);
+                option.textContent = test.name;
+                select.appendChild(option);
+            });
+            if (managementPilotTests.has(previous)) select.value = previous;
+        }
+        refreshPilotDetails();
+    }
+
+    pilotElement("select").addEventListener("change", () => {
+        hideManagementPilotPin();
+        showPilotMessage("", true);
+        refreshPilotDetails();
+    });
+
+    async function runManagementPilot(action) {
+        const test = selectedPilot();
+        if (managementBusy || !test ||
+            (action === "program" && !test.can_program) ||
+            (action === "remove" && !test.can_remove) ||
+            (action === "reconcile" && !test.can_reconcile)) return;
+
+        const prompts = {
+            program: "Program a temporary test PIN on A101 Main for up to 15 minutes?",
+            remove: "Remove the verified test PIN from A101 Main?",
+            reconcile: "Check A101 Main and clear the uncertain state only if the test PIN is absent?"
+        };
+        if (!confirm(prompts[action])) return;
+
+        hideManagementPilotPin();
+        managementBusy = true;
+        refreshPilotDetails();
+        showPilotMessage("Checking A101 Main. Please wait…", true);
+        const endpoints = {
+            program: "program-management-test",
+            remove: "remove-management-test",
+            reconcile: "reconcile-management-test"
+        };
+        let resultMessage = "";
+        let success = false;
+        try {
+            const parameters = new URLSearchParams({
+                code_id: String(test.code_id),
+                csrf_token: "{{CSRF_TOKEN}}",
+                confirm: "1"
+            });
+            const result = await managementRequest(endpoints[action], parameters);
+            success = true;
+            resultMessage = result.message;
+            if (result.start && result.end) {
+                resultMessage += ". Starts " + formatPilotTime(result.start)
+                    + "; expires " + formatPilotTime(result.end) + ".";
+            }
+        } catch (error) {
+            resultMessage = error.message + " Check the status before retrying.";
+        } finally {
+            // Refresh authoritative database state even after a timeout.
+            // Do not automatically repeat a physical programming request.
+            await loadManagementCodes();
+            managementBusy = false;
+            refreshPilotDetails();
+            showPilotMessage(resultMessage, success);
+        }
+    }
+
+    pilotElement("program").addEventListener("click", () => runManagementPilot("program"));
+    pilotElement("remove").addEventListener("click", () => runManagementPilot("remove"));
+    pilotElement("reconcile").addEventListener("click", () => runManagementPilot("reconcile"));
+
+    pilotElement("refresh").addEventListener("click", async () => {
+        if (managementBusy) return;
+        managementBusy = true;
+        hideManagementPilotPin();
+        refreshPilotDetails();
+        try {
+            const loaded = await loadManagementCodes();
+            if (loaded) showPilotMessage("Test status refreshed.", true);
+        } finally {
+            managementBusy = false;
+            refreshPilotDetails();
+        }
+    });
+
+    pilotElement("show").addEventListener("click", async () => {
+        const test = selectedPilot();
+        if (managementBusy || !test) return;
+        if (!pilotElement("pin").hidden) {
+            hideManagementPilotPin();
+            return;
+        }
+        managementBusy = true;
+        refreshPilotDetails();
+        try {
+            const result = await managementRequest("reveal-management-pin",
+                new URLSearchParams({
+                    code_id: String(test.code_id),
+                    csrf_token: "{{CSRF_TOKEN}}"
+                })
+            );
+            if (selectedPilot() !== test ||
+                !document.getElementById("page-management-codes")
+                    .classList.contains("active")) return;
+            if (!/^[0-9]{4}$/.test(result.pin)) throw new Error("Invalid saved PIN");
+            pilotElement("pin").textContent = result.pin;
+            pilotElement("pin").hidden = false;
+            pilotElement("show").textContent = "Hide Test PIN";
+            managementPilotPinTimer = setTimeout(hideManagementPilotPin, 30000);
+        } catch (error) {
+            showPilotMessage(error.message, false);
+        } finally {
+            managementBusy = false;
+            refreshPilotDetails();
+        }
+    });
+
+    setInterval(refreshPilotDetails, 15000);
+
+    async function loadManagementCodes() {
         const content = document.getElementById(
             "management-admin-content"
         );
@@ -4231,8 +4711,11 @@ fetch("a101-status")
             const doorData = await doorResponse.json();
 
             if (!doorData.can_manage) {
+                renderManagementPilot([]);
+                content.hidden = true;
+                message.hidden = false;
                 message.textContent = "Administrator access required.";
-                return;
+                return false;
             }
 
             const response = await fetch("management-codes", {
@@ -4246,6 +4729,7 @@ fetch("a101-status")
             const data = await response.json();
 
             renderManagementDoors(doorData.doors);
+            renderManagementPilot(data.pilot_tests || []);
 
             const container = document.getElementById(
                 "saved-management-codes"
@@ -4282,7 +4766,7 @@ fetch("a101-status")
 
                 data.codes.forEach(code => {
                     const row = table.insertRow();
-
+                    const test = managementPilotTests.get(String(code.id));
                     const days = code.allowed_days.split(",")
                         .map(day => dayNames[day] || day)
                         .join(", ");
@@ -4296,9 +4780,10 @@ fetch("a101-status")
                             : code.start_time + " - " + code.end_time,
                         code.effective_date,
                         code.expiration_date || "No Expiration",
-                        code.status === "Pending"
-                            ? "Pending - Inactive"
-                            : code.status
+                        test && test.door.programming_status !== "Pending"
+                            ? pilotStatusLabel(test)
+                            : code.status === "Pending"
+                                ? "Pending - Inactive" : code.status
                     ].forEach(value => {
                         row.insertCell().textContent = value ?? "";
                     });
@@ -4306,7 +4791,11 @@ fetch("a101-status")
                     row.cells[6].className =
                         code.status === "Revoked"
                             ? "management-revoked"
-                            : "management-pending";
+                            : test && test.door.programming_status === "Uncertain"
+                                ? "management-error"
+                                : test && ["Programmed", "Removed"].includes(
+                                    test.door.programming_status)
+                                    ? "management-success" : "management-pending";
 
                     const actions = row.insertCell();
 
@@ -4348,7 +4837,8 @@ fetch("a101-status")
 
                         actions.appendChild(controls);
                     } else {
-                        actions.textContent = "—";
+                        actions.textContent = test
+                            ? "Use test controls above" : "—";
                     }
                 });
 
@@ -4357,11 +4847,14 @@ fetch("a101-status")
 
             content.hidden = false;
             message.hidden = true;
+            return true;
 
         } catch (error) {
+            renderManagementPilot([]);
             content.hidden = true;
             message.hidden = false;
             message.textContent = "Unable to load management codes.";
+            return false;
         }
     }
 
