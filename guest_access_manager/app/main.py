@@ -25,9 +25,9 @@ from database import get_management_codes
 from database import save_management_code
 from database import update_management_code
 from database import revoke_management_code
+from database import get_management_code_pin
 
 from urllib.parse import parse_qs
-
 PORT = 8099
 # Keep the web server restricted to Home Assistant ingress.
 # Direct network access remains disabled during development.
