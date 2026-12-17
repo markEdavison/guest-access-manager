@@ -27,13 +27,16 @@ from database import update_management_code
 from database import revoke_management_code
 from database import get_management_code_pin
 from guest_service import get_guest_access_status
-from guest_jobs import guest_jobs, plan_revision, GuestJobError, ACTIONS
+from guest_jobs import (
+    guest_jobs, plan_revision, GuestJobError, ACTIONS,
+    initialize_checkout_tracking, checkout_status
+)
 from access_service import (
     get_management_pilot_status,
     program_management_pilot,
     remove_management_pilot,
     reconcile_management_pilot,
-    PILOT_DOOR_ID
+    PILOT_DOOR_ID, _OPERATION_LOCK
 )
 
 # The existing authenticated management-code handler dispatches these
@@ -346,7 +349,16 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                             "error": "A guest access operation is running. Try again when it finishes."
                         })
                         return
-                    result = PILOT_ACTIONS[self.path](code_id)
+                    if not _OPERATION_LOCK.acquire(blocking=False):
+                        send_management_result(409, {
+                            "success": False,
+                            "error": "Another lock operation is running. Try again when it finishes."
+                        })
+                        return
+                    try:
+                        result = PILOT_ACTIONS[self.path](code_id)
+                    finally:
+                        _OPERATION_LOCK.release()
                     if (
                         self.path == "/program-management-test"
                         and result["success"]
@@ -1558,6 +1570,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                 output["preview_only"] = not plan["live_programming_enabled"]
                 output["revision"] = plan_revision(plan)
                 output.update(job_state)
+                output["checkout_cleanup"] = checkout_status(plan)
                 output["doors"] = [
                     {
                         "door_id": door["door_id"],
@@ -2762,6 +2775,17 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     margin: 12px 0 0;
 }
 
+.guest-checkout-panel {
+    border-top: 1px solid #dce3eb;
+    margin-top: 20px;
+    padding-top: 16px;
+}
+
+.guest-checkout-panel h3,
+.guest-checkout-panel p {
+    margin: 0 0 8px;
+}
+
 #guest-access-cancel:not(:disabled),
 #guest-access-remove:not(:disabled) {
     background: #b91c1c;
@@ -3641,6 +3665,13 @@ fetch("a101-status")
                             <button type="button" id="guest-access-complete" disabled hidden>Complete Checkout</button>
                         </div>
                         <p id="guest-access-operation" role="status" aria-live="polite" hidden></p>
+
+                        <div class="guest-checkout-panel">
+                            <h3>Automatic Checkout Cleanup</h3>
+                            <p id="guest-access-checkout-mode" class="guest-access-muted"></p>
+                            <p id="guest-access-checkout-status" role="status"></p>
+                            <p id="guest-access-checkout-retry" class="guest-access-muted" hidden></p>
+                        </div>
                     </div>
 
                     <div class="guest-access-card">
@@ -3899,6 +3930,29 @@ function renderGuestAccessPlan(reservation, plan) {
     notice.hidden = plan.live_programming_enabled;
     guestAccessCurrentPlan = plan;
     setGuestAccessButtons(plan);
+    if (!plan.can_reveal || plan.busy) hideGuestAccessPin();
+
+    const cleanup = plan.checkout_cleanup;
+    if (cleanup) {
+        guestAccessElement("checkout-mode").textContent = cleanup.automation_enabled
+            ? "Enabled — removes expired guest codes after checkout."
+            : "Disabled during pilot testing. No automatic lock commands will run.";
+        const status = guestAccessElement("checkout-status");
+        status.textContent = cleanup.state + " — " + cleanup.message;
+        status.className = cleanup.state === "Complete" ? "guest-access-ok" :
+            (["Review", "Retry"].includes(cleanup.state) ? "guest-access-warning" : "");
+        const retry = guestAccessElement("checkout-retry");
+        const parts = [];
+        if (cleanup.attempt_count) {
+            parts.push("Attempts: " + cleanup.attempt_count + " of " + cleanup.max_attempts);
+        }
+        if (cleanup.next_attempt_at) {
+            parts.push("Next retry: " +
+                formatGuestAccessTime(new Date(cleanup.next_attempt_at * 1000).toISOString()));
+        }
+        retry.textContent = parts.join(" — ");
+        retry.hidden = !parts.length;
+    }
 
     const job = plan.job;
     if (job && (job.state === "Running" || job.state === "Failed" || job.state === "Succeeded")) {
@@ -3989,6 +4043,11 @@ async function loadGuestAccessPlan(poll = false) {
             guestAccessPollTimer = setTimeout(() => loadGuestAccessPlan(true), 2000);
         } else {
             await claimGuestAccessPin(plan, request);
+            if (request === guestAccessRequest && guestAccessPageActive() &&
+                plan.checkout_cleanup && plan.checkout_cleanup.automation_enabled &&
+                (plan.status === "Scheduled" || plan.checkout_cleanup.state === "Retry")) {
+                guestAccessPollTimer = setTimeout(() => loadGuestAccessPlan(true), 15000);
+            }
         }
     } catch (error) {
         if (request !== guestAccessRequest || !guestAccessPageActive()) return;
@@ -5807,6 +5866,7 @@ window.addEventListener("pagehide", stopGuestAccessView);
 
 if __name__ == "__main__":
     initialize_database()
+    initialize_checkout_tracking()
 
     from auth import create_staff_user
 
@@ -5831,5 +5891,9 @@ if __name__ == "__main__":
             print("Initial administrator account created.", flush=True)
 
     server = HTTPServer((HOST, PORT), GuestAccessHandler)
+    if guest_jobs.start_checkout_scheduler():
+        print("Automatic checkout cleanup enabled.", flush=True)
+    else:
+        print("Automatic checkout cleanup disabled.", flush=True)
     print(f"Guest Access Manager listening on port {PORT}", flush=True)
     server.serve_forever()
