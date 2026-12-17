@@ -1390,7 +1390,53 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
     opacity: 0.4;
     cursor: not-allowed;
 }
-            </style>
+#saved-reservations th:nth-child(6),
+#saved-reservations th:nth-child(7),
+#saved-reservations td:nth-child(6),
+#saved-reservations td:nth-child(7) {
+    min-width: 115px;
+    white-space: nowrap;
+}
+
+#saved-reservations td:nth-child(4) {
+    max-width: 320px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+}
+
+#saved-reservations td:nth-child(9) {
+    text-align: center;
+}
+
+#saved-reservations .reservation-date {
+    font-weight: 500;
+}
+
+#saved-reservations .reservation-time {
+    color: #64748b;
+    margin-top: 4px;
+    font-size: 12px;
+}
+#saved-reservations .status-pending {
+    color: #15803d;
+    font-weight: 600;
+}
+
+#saved-reservations .status-cancelled {
+    color: #94a3b8;
+    font-weight: 500;
+}
+
+#saved-reservations .status-completed {
+    color: #64748b;
+    font-weight: 500;
+}
+
+#saved-reservations .status-active {
+    color: #2563eb;
+    font-weight: 600;
+}
+</style>
         </head>
         <body>
 
@@ -1790,10 +1836,16 @@ fetch("configuration-summary")
             <section id="page-reservations" class="page-section">
                 <h2>Saved Reservations</h2>
 
-                <div id="saved-reservations">
-                    Loading reservations...
-                </div>
-            </section>
+                <label style="display: inline-flex;
+                              align-items: center;
+                              gap: 8px;
+                              margin-bottom: 16px;
+                              cursor: pointer;">
+                    <input type="checkbox" id="show-cancelled">
+                    Show Cancelled Reservations
+                </label>
+
+                <div id="saved-reservations">Loading reservations...</div>            </section>
 
 <script>
 function formatReservationDate(value) {
@@ -1850,9 +1902,53 @@ fetch("reservations")
             headerRow.appendChild(cell);
         });
 
-        data.reservations.forEach(reservation => {
-            const row = table.insertRow();
+        const nowParts = new Intl.DateTimeFormat("en-US", {
+            timeZone: "America/Chicago",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            hourCycle: "h23"
+        }).formatToParts(new Date());
 
+        const parts = Object.fromEntries(
+            nowParts.map(part => [part.type, part.value])
+        );
+
+        const now = `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+
+        function reservationGroup(reservation) {
+            if (reservation.status === "Cancelled") return 3;
+            if (reservation.status === "Completed") return 2;
+            if (reservation.checkout <= now) return 2;
+            if (reservation.checkin > now) return 1;
+            return 0;
+        }
+
+        const sortedReservations = [...data.reservations].sort((a, b) => {
+            const groupA = reservationGroup(a);
+            const groupB = reservationGroup(b);
+
+            if (groupA !== groupB) {
+                return groupA - groupB;
+            }
+
+            if (groupA >= 2) {
+                return b.checkin.localeCompare(a.checkin);
+            }
+
+            return a.checkin.localeCompare(b.checkin);
+        });
+
+        sortedReservations.forEach(reservation => {
+            const row = table.insertRow();
+            if (reservation.status === "Cancelled") {
+                row.classList.add("cancelled-reservation");
+                row.hidden = !document.getElementById(
+                    "show-cancelled"
+                ).checked;
+            }
             const values = [
                 reservation.reservation_number,
                 reservation.guest_name,
@@ -1865,13 +1961,55 @@ fetch("reservations")
                 formatReservationDate(reservation.checkout),
                 reservation.status
             ];
-            values.forEach(value => {
+            values.forEach((value, index) => {
                 const cell = row.insertCell();
-                cell.textContent = value ?? "";
-            });
-            const actions = row.insertCell();
 
-            const editButton = document.createElement("button");
+                if (index === 5 || index === 6) {
+                    const dateValue = index === 5
+                        ? reservation.checkin
+                        : reservation.checkout;
+
+                    const date = new Date(dateValue);
+
+                    if (!dateValue || Number.isNaN(date.getTime())) {
+                        cell.textContent = dateValue ?? "";
+                        return;
+                    }
+
+                    const dateLine = document.createElement("div");
+                    dateLine.className = "reservation-date";
+                    dateLine.textContent = date.toLocaleDateString("en-US", {
+                        month: "short",
+                        day: "numeric",
+                        year: "numeric"
+                    });
+
+                    const timeLine = document.createElement("div");
+                    timeLine.className = "reservation-time";
+                    timeLine.textContent = date.toLocaleTimeString("en-US", {
+                        hour: "numeric",
+                        minute: "2-digit",
+                        hour12: true
+                    });
+
+                    cell.appendChild(dateLine);
+                    cell.appendChild(timeLine);
+                } else {
+                    cell.textContent = value ?? "";
+
+                    if (index === 7) {
+                        cell.classList.add(
+                            "status-" + reservation.status.toLowerCase()
+                        );
+                    }
+                }
+            });            const actions = row.insertCell();
+
+            if (reservation.status !== "Pending") {
+                actions.textContent = "—";
+                actions.style.color = "#94a3b8";
+                return;
+            }            const editButton = document.createElement("button");
             editButton.textContent = "Edit";
             editButton.type = "button";
             editButton.className = "reservation-edit";
@@ -1978,7 +2116,13 @@ fetch("reservations")
             actions.appendChild(buttonGroup);        });
 
         container.appendChild(table);
-    })
+        document.getElementById("show-cancelled")
+            .addEventListener("change", function() {
+                container.querySelectorAll(".cancelled-reservation")
+                    .forEach(row => {
+                        row.hidden = !this.checked;
+                    });
+            });    })
     .catch(() => {
         document.getElementById("saved-reservations").textContent =
             "Unable to load saved reservations.";
