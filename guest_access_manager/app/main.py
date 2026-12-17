@@ -22,6 +22,9 @@ from database import get_rooms
 from database import get_doors
 from database import set_door_enabled
 from database import get_management_codes
+from database import save_management_code
+from database import update_management_code
+from database import revoke_management_code
 
 from urllib.parse import parse_qs
 
@@ -47,7 +50,158 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         if content_length <= 0 or content_length > 4096:
             self.send_error(413, "Invalid request size")
             return
-            
+        if self.path in (
+            "/save-management-code",
+            "/update-management-code",
+            "/revoke-management-code"
+        ):
+            from http.cookies import SimpleCookie
+            from auth import verify_csrf_token
+
+            def send_management_result(status, payload):
+                data = json.dumps(payload).encode("utf-8")
+
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            cookies = SimpleCookie()
+
+            try:
+                cookies.load(self.headers.get("Cookie", ""))
+                session = cookies.get("gam_session")
+                token = session.value if session else None
+            except Exception:
+                token = None
+
+            user = get_session_user(token)
+
+            if not user or user.get("role") != "admin":
+                send_management_result(403, {
+                    "success": False,
+                    "error": "Administrator access required"
+                })
+                return
+
+            csrf_cookie = cookies.get("gam_csrf")
+            expected_token = (
+                csrf_cookie.value if csrf_cookie else None
+            )
+
+            try:
+                body = self.rfile.read(content_length)
+
+                form = parse_qs(
+                    body.decode("utf-8"),
+                    keep_blank_values=True,
+                    max_num_fields=100
+                )
+
+                submitted_tokens = form.get("csrf_token", [])
+
+            except (UnicodeDecodeError, ValueError):
+                send_management_result(400, {
+                    "success": False,
+                    "error": "Invalid management code request"
+                })
+                return
+
+            if (
+                not expected_token
+                or len(submitted_tokens) != 1
+                or not verify_csrf_token(
+                    submitted_tokens[0], expected_token
+                )
+            ):
+                send_management_result(403, {
+                    "success": False,
+                    "error": "Invalid security token"
+                })
+                return
+
+            def field(name, default=""):
+                values = form.get(name, [default])
+
+                if len(values) != 1:
+                    raise ValueError("Invalid form field: " + name)
+
+                return values[0].strip()
+
+            try:
+                code_id = None
+
+                if self.path != "/save-management-code":
+                    code_id = int(field("code_id"))
+
+                    if code_id <= 0:
+                        raise ValueError("Invalid management code ID")
+
+                if self.path == "/revoke-management-code":
+                    revoke_management_code(code_id)
+
+                    send_management_result(200, {
+                        "success": True,
+                        "message": "Management code revoked"
+                    })
+                    return
+
+                all_day_value = field("all_day", "0")
+
+                if all_day_value not in ("0", "1"):
+                    raise ValueError("Invalid access schedule")
+
+                arguments = (
+                    field("code_name"),
+                    field("pin"),
+                    form.get("allowed_days", []),
+                    all_day_value == "1",
+                    field("start_time"),
+                    field("end_time"),
+                    field("effective_date"),
+                    field("expiration_date"),
+                    form.get("doors", [])
+                )
+
+                if self.path == "/save-management-code":
+                    code_id = save_management_code(*arguments)
+                    message = "Management code saved"
+
+                else:
+                    update_management_code(
+                        code_id,
+                        *arguments
+                    )
+                    message = "Management code updated"
+
+                send_management_result(200, {
+                    "success": True,
+                    "code_id": code_id,
+                    "message": message
+                })
+
+            except ValueError as error:
+                send_management_result(400, {
+                    "success": False,
+                    "error": str(error)
+                })
+
+            except Exception as error:
+                print(
+                    "Management code operation failed:",
+                    type(error).__name__,
+                    flush=True
+                )
+
+                send_management_result(500, {
+                    "success": False,
+                    "error": "Unable to save management code"
+                })
+
+            return 
+
         if self.path == "/set-door-enabled":
             from http.cookies import SimpleCookie
             from auth import verify_csrf_token
@@ -1907,7 +2061,69 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         repeat(auto-fit, minmax(min(100%, 260px), 1fr));
     gap: 16px;
 }
+#management-door-list {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+}
 
+@media (max-width: 1250px) {
+    #management-door-list {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 700px) {
+    #management-door-list {
+        grid-template-columns: minmax(0, 1fr);
+    }
+}
+
+#management-form input:disabled {
+    background: #e9edf2;
+    color: #8792a2;
+    cursor: not-allowed;
+}
+
+#management-message {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.management-success {
+    color: #15803d;
+}
+
+.management-error {
+    color: #b91c1c;
+}
+
+.management-actions {
+    display: flex;
+    gap: 6px;
+    white-space: nowrap;
+}
+
+.management-actions button {
+    margin: 0;
+    padding: 6px 12px;
+    font-size: 12px;
+}
+
+.management-revoke {
+    background: #b91c1c;
+    color: white;
+}
+
+.management-revoked {
+    color: #b91c1c;
+    font-weight: 600;
+}
+
+.management-pending {
+    color: #b45309;
+    font-weight: 600;
+}
 .management-suite {
     border: 1px solid #dbe1e8;
     border-radius: 8px;
@@ -2768,6 +2984,13 @@ fetch("a101-status")
 
                     <form id="management-form">
 
+                        <input type="hidden"
+                            id="management-code-id"
+                            name="code_id">
+
+                        <input type="hidden"
+                            name="csrf_token"
+                            value="{{CSRF_TOKEN}}">
                         <div class="reservation-grid">
 
                             <div class="form-field">
@@ -2932,27 +3155,32 @@ fetch("a101-status")
                         <p>
                             <label>
                                 <input type="checkbox"
-                                    name="enabled">
+                                    name="enabled" disabled>
                                 Enabled
                             </label>
                         </p>
 
-                        <button type="submit" disabled>
+                        <button type="submit"
+                            id="management-submit">
                             Save Management Code
                         </button>
-
+                        
                         <button type="button"
                             id="management-reset"
                             class="secondary-button">
                             Clear Form
                         </button>
 
-                        <p class="management-notice">
-                            Configuration preview only.
-                            Saving and automatic lock programming
-                            are not yet available.
-                        </p>
+                        <p id="management-message"
+                            role="status"
+                            aria-live="polite"></p>
 
+                        <p class="management-notice">
+                            Saved codes remain inactive.
+                            Automatic lock programming is not yet available.
+                            Use test PINs only.
+                        </p>
+                        
                     </form>
 
                     <h3>Saved Management Codes</h3>
@@ -3597,27 +3825,297 @@ fetch("a101-status")
                 : "Hide";
         });
 
+    let managementBusy = false;
+
+    function showManagementMessage(message, success) {
+        const element = document.getElementById(
+            "management-message"
+        );
+
+        element.textContent = message;
+
+        element.className = success
+            ? "management-success"
+            : "management-error";
+    }
+
+    function resetManagementForm() {
+        const form = document.getElementById("management-form");
+
+        form.reset();
+
+        document.getElementById("management-code-id").value = "";
+
+        document.getElementById("management-heading")
+            .textContent = "New Management Code";
+
+        document.getElementById("management-submit")
+            .textContent = "Save Management Code";
+
+        document.getElementById("management-reset")
+            .textContent = "Clear Form";
+
+        const pin = document.getElementById("management-pin");
+
+        pin.value = "";
+        pin.required = true;
+        pin.type = "password";
+        pin.placeholder = "4-digit PIN";
+
+        document.getElementById("management-show-pin")
+            .textContent = "Show";
+
+        setManagementDefaultDate();
+        updateManagementSchedule();
+        updateManagementSelection();
+
+        showManagementMessage("", true);
+    }
+
     document.getElementById("management-reset")
         .addEventListener("click", () => {
-            document.getElementById("management-form").reset();
-
-            document.getElementById("management-pin")
-                .type = "password";
-
-            document.getElementById("management-show-pin")
-                .textContent = "Show";
-
-            setManagementDefaultDate();
-            updateManagementSchedule();
-            updateManagementSelection();
+            if (!managementBusy) {
+                resetManagementForm();
+            }
         });
+
+    function editManagementCode(code) {
+        if (managementBusy) {
+            return;
+        }
+
+        resetManagementForm();
+
+        const form = document.getElementById("management-form");
+
+        document.getElementById("management-code-id").value =
+            code.id;
+
+        form.elements.namedItem("code_name").value =
+            code.code_name;
+
+        const pin = document.getElementById("management-pin");
+
+        pin.value = "";
+        pin.required = false;
+        pin.placeholder = "Leave blank to keep existing PIN";
+
+        const selectedDoors = new Set(
+            code.doors.map(door => door.door_id)
+        );
+
+        document.querySelectorAll(".management-door-checkbox")
+            .forEach(box => {
+                box.checked = selectedDoors.has(box.value);
+            });
+
+        const days = code.allowed_days.split(",");
+
+        form.querySelectorAll('input[name="allowed_days"]')
+            .forEach(box => {
+                box.checked = days.includes(box.value);
+            });
+
+        document.getElementById("management-all-day").checked =
+            Boolean(code.all_day);
+
+        document.getElementById("management-start-time").value =
+            code.start_time || "08:00";
+
+        document.getElementById("management-end-time").value =
+            code.end_time || "17:00";
+
+        document.getElementById("management-effective-date").value =
+            code.effective_date;
+
+        document.getElementById("management-expiration-date").value =
+            code.expiration_date || "";
+
+        document.getElementById("management-no-expiration").checked =
+            !code.expiration_date;
+
+        document.getElementById("management-heading")
+            .textContent = "Edit Management Code";
+
+        document.getElementById("management-submit")
+            .textContent = "Update Management Code";
+
+        document.getElementById("management-reset")
+            .textContent = "Cancel Editing";
+
+        updateManagementSchedule();
+        updateManagementSelection();
+
+        document.getElementById("management-heading")
+            .scrollIntoView({
+                behavior: "smooth",
+                block: "start"
+            });
+    }
+
+    async function managementRequest(endpoint, parameters) {
+        const response = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+                "Content-Type":
+                    "application/x-www-form-urlencoded"
+            },
+            body: parameters
+        });
+
+        let result;
+
+        try {
+            result = await response.json();
+        } catch (error) {
+            throw new Error(
+                "Request failed. HTTP " + response.status
+            );
+        }
+
+        if (!response.ok || !result.success) {
+            throw new Error(
+                result.error || "Management code request failed"
+            );
+        }
+
+        return result;
+    }
 
     document.getElementById("management-form")
-        .addEventListener("submit", event => {
+        .addEventListener("submit", async event => {
             event.preventDefault();
+
+            if (managementBusy) {
+                return;
+            }
+
+            const form = event.currentTarget;
+            const parameters = new URLSearchParams(
+                new FormData(form)
+            );
+
+            const codeId = document.getElementById(
+                "management-code-id"
+            ).value;
+
+            const allDay = document.getElementById(
+                "management-all-day"
+            ).checked;
+
+            const noExpiration = document.getElementById(
+                "management-no-expiration"
+            ).checked;
+
+            parameters.set("all_day", allDay ? "1" : "0");
+
+            if (allDay) {
+                parameters.set("start_time", "");
+                parameters.set("end_time", "");
+            }
+
+            if (noExpiration) {
+                parameters.set("expiration_date", "");
+            } else if (!parameters.get("expiration_date")) {
+                showManagementMessage(
+                    "Enter an expiration date.",
+                    false
+                );
+                return;
+            }
+
+            if (!parameters.getAll("doors").length) {
+                showManagementMessage(
+                    "Select at least one door.",
+                    false
+                );
+                return;
+            }
+
+            if (!parameters.getAll("allowed_days").length) {
+                showManagementMessage(
+                    "Select at least one weekday.",
+                    false
+                );
+                return;
+            }
+
+            const endpoint = codeId
+                ? "update-management-code"
+                : "save-management-code";
+
+            const button = document.getElementById(
+                "management-submit"
+            );
+
+            managementBusy = true;
+            button.disabled = true;
+
+            try {
+                const result = await managementRequest(
+                    endpoint,
+                    parameters
+                );
+
+                resetManagementForm();
+
+                await loadManagementCodes();
+
+                showManagementMessage(result.message, true);
+
+            } catch (error) {
+                showManagementMessage(error.message, false);
+
+            } finally {
+                managementBusy = false;
+                button.disabled = false;
+            }
         });
 
-    async function loadManagementCodes() {
+    async function revokeManagementCode(code) {
+        if (managementBusy) {
+            return;
+        }
+
+        if (!confirm(
+            "Revoke management code: " + code.code_name + "?"
+        )) {
+            return;
+        }
+
+        managementBusy = true;
+
+        const button = document.getElementById(
+            "management-submit"
+        );
+
+        button.disabled = true;
+
+        try {
+            const parameters = new URLSearchParams({
+                code_id: String(code.id),
+                csrf_token: "{{CSRF_TOKEN}}"
+            });
+
+            const result = await managementRequest(
+                "revoke-management-code",
+                parameters
+            );
+
+            resetManagementForm();
+
+            await loadManagementCodes();
+
+            showManagementMessage(result.message, true);
+
+        } catch (error) {
+            showManagementMessage(error.message, false);
+
+        } finally {
+            managementBusy = false;
+            button.disabled = false;
+        }
+    }    async function loadManagementCodes() {
         const content = document.getElementById(
             "management-admin-content"
         );
@@ -3673,7 +4171,8 @@ fetch("a101-status")
                     "Access Hours",
                     "Effective Date",
                     "Expiration",
-                    "Status"
+                    "Status",
+                    "Actions"
                 ].forEach(label => {
                     const th = document.createElement("th");
                     th.textContent = label;
@@ -3702,10 +4201,60 @@ fetch("a101-status")
                             : code.start_time + " - " + code.end_time,
                         code.effective_date,
                         code.expiration_date || "No Expiration",
-                        code.status
+                        code.status === "Pending"
+                            ? "Pending - Inactive"
+                            : code.status
                     ].forEach(value => {
                         row.insertCell().textContent = value ?? "";
                     });
+
+                    row.cells[6].className =
+                        code.status === "Revoked"
+                            ? "management-revoked"
+                            : "management-pending";
+
+                    const actions = row.insertCell();
+
+                    if (
+                        code.status === "Pending"
+                        && !code.enabled
+                        && code.doors.every(
+                            door =>
+                                door.programming_status === "Pending"
+                        )
+                    ) {
+                        const controls = document.createElement("div");
+
+                        controls.className = "management-actions";
+
+                        const editButton =
+                            document.createElement("button");
+
+                        editButton.type = "button";
+                        editButton.textContent = "Edit";
+
+                        editButton.addEventListener("click", () => {
+                            editManagementCode(code);
+                        });
+
+                        const revokeButton =
+                            document.createElement("button");
+
+                        revokeButton.type = "button";
+                        revokeButton.textContent = "Revoke";
+                        revokeButton.className = "management-revoke";
+
+                        revokeButton.addEventListener("click", () => {
+                            revokeManagementCode(code);
+                        });
+
+                        controls.appendChild(editButton);
+                        controls.appendChild(revokeButton);
+
+                        actions.appendChild(controls);
+                    } else {
+                        actions.textContent = "—";
+                    }
                 });
 
                 container.appendChild(table);
