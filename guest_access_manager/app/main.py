@@ -1198,7 +1198,22 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         return
 
     def do_GET(self):
+        if self.path == "/SC_Logo.svg":
+            try:
+                with open("/app/SC_Logo.svg", "rb") as file:
+                    data = file.read()
 
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            except OSError:
+                self.send_error(404, "Logo not found")
+
+            return
         if self.path == "/logout":
             # Logout will be implemented as a protected
             # POST request to prevent unwanted logouts.
@@ -1911,7 +1926,7 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         <!DOCTYPE html>
         <html>
         <head>
-            <title>Guest Access Manager</title>
+            <title>Squire Creek | Golf House Guest Access</title>
             <meta name="viewport" content="width=device-width, initial-scale=1">
 
             <style>
@@ -2117,7 +2132,30 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
                     padding: 22px 24px;
                     margin: -24px -24px 24px;
                 }
+.app-brand {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+}
 
+.club-logo {
+    width: 180px;
+    height: auto;
+    flex-shrink: 0;
+    filter: brightness(0) invert(1);
+}
+
+@media (max-width: 700px) {
+    .app-brand {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 10px;
+    }
+
+    .club-logo {
+        width: 140px;
+    }
+}
                 .app-header h1 {
                     background: none;
                     padding: 0;
@@ -3089,14 +3127,17 @@ class GuestAccessHandler(BaseHTTPRequestHandler):
         <body>
 
 
-            <header class="app-header">
-                <div>
-                    <h1>Guest Access Manager</h1>
-                    <div class="app-subtitle">
-                        Front Desk Management System
-                    </div>
-                </div>
-
+<header class="app-header">
+    <div class="app-brand">
+        <img src="SC_Logo.svg" class="club-logo" alt="">
+        <div>
+            <h1>Squire Creek Country Club</h1>
+            <div class="app-subtitle">
+                Golf House Guest Access
+            </div>
+        </div>
+    </div>
+    
                 <form method="POST" action="logout" class="logout-form">
                     <input type="hidden"
                            name="csrf_token"
